@@ -16,9 +16,19 @@ dev = [
   "pytest>=8",
 ]
 
+[project.entry-points."evalkit.components"]
+rag_qa = "evalkit.plugins.rag_qa:register_components"
+ie = "evalkit.plugins.ie:register_components"
+
 [tool.setuptools]
-packages = ["evalkit", "evalkit.core"]
-package-dir = { evalkit = ".", "evalkit.core" = "core" }
+packages = [
+  "evalkit",
+  "evalkit.core",
+  "evalkit.plugins",
+  "evalkit.plugins.rag_qa",
+  "evalkit.plugins.ie",
+]
+package-dir = { evalkit = ".", "evalkit.core" = "core", "evalkit.plugins" = "plugins", "evalkit.plugins.rag_qa" = "plugins/rag_qa", "evalkit.plugins.ie" = "plugins/ie" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
