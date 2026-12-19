@@ -1,0 +1,60 @@
+# EvalKit Agent Charter
+
+Scope: 本仓库是 EvalKit 的实现仓库——面向多项目复用的通用 AI 评测框架。V1 覆盖 LLM、RAG 与信息抽取评测，并通过插件扩展到 Agent、多模态文档与微调评测。权威基线见 [SPEC.md](SPEC.md) 与 [ARCH-001](docs/architecture/ARCH-001-evalkit-v1.md)。本仓库不是业务项目集合：领域逻辑只能进入插件，禁止进入 `core` 内核。
+
+## Precedence
+
+来源冲突时按以下顺序裁决，并记录冲突而不是静默取舍：
+
+1. 仓库所有者针对当前任务的明确指令或批准。
+2. 本 `AGENTS.md`（范围、命令、边界）。
+3. SPEC、架构与契约文档。
+4. Task 记录与计划。
+5. Coding-agent 协议默认值（例如 BTAE skill）。
+
+## Repository map
+
+| Area | Path | Notes |
+| --- | --- | --- |
+| Authority charter | [AGENTS.md](AGENTS.md) | Agent 入口与仓库规则。 |
+| V1 spec | [SPEC.md](SPEC.md) | V1 可观察行为、契约与验收条件。 |
+| Architecture baseline | [ARCH-001](docs/architecture/ARCH-001-evalkit-v1.md) | 所有者提供的 V1.0 设计基线；按 PR-1 至 PR-4 顺序实施。 |
+| Task records | [docs/tasks/](docs/tasks/) | 当前初始化记录为 [TASK-001](docs/tasks/TASK-001-bootstrap.md)；后续任务复用此目录。 |
+| Evidence | [docs/evidence/](docs/evidence/) | 当前初始化证据为 [EVIDENCE-001](docs/evidence/EVIDENCE-001-bootstrap.md)。 |
+| Implementation | Not yet created | 计划中的 EvalKit 包布局见 ARCH-001；不要创建空壳目录。 |
+
+## Authoritative commands
+
+初始化时尚无包清单、构建配置或 CI 配置，因此没有已配置的安装、类型检查、测试或 lint 命令。不要凭空发明命令。PR-1 必须添加 Python 包与工具配置并更新本表。文档类改动从仓库根目录运行 BTAE 文档检查器：
+
+| Purpose | Command |
+| --- | --- |
+| Docs links / backticked paths / BTAE IDs | `python3 "$BTAE_SKILL/scripts/check-docs-links.py" --root . --check-ids <paths>` |
+
+`BTAE_SKILL` 指向包含 BTAE `SKILL.md` 的目录（本会话为 `/home/yangzs/.agents/skills/btae-coding-agent`）。实际执行的精确命令必须记录在 task 与 evidence 中。
+
+## Boundaries
+
+- Protected paths（修改或删除前需仓库所有者明确批准）：`LICENSE`、`.gitignore`，以及后续建立的契约/schema 文件。
+- Core 纯净边界：`core` 内不得出现任何领域导入或领域词汇（rag_qa、ie、plugins、slurm）；通过 AST 契约门禁验证。
+- 锁定规则：修改 core 契约、Manifest schema 或插件输出契约属于契约变更（至少 T2；T3 需要 ADR），必须在同一改动中更新 SPEC 与架构文档。
+- Forbidden operations：仓库内写入密钥、破坏性 git 命令、访问生产数据、超出任务范围的网络副作用。
+- Protected CI：当前无 CI 配置；后续若加入受保护 workflow，不得擅自编辑，应给出补丁提案并将检查标为 `local-only`。
+- Bindings/config：初始化阶段无；包配置与 entry_points 策略由 PR-1 及后续任务负责。
+
+## Workflow and evidence
+
+- 按 feature / bugfix / refactor / exploration / adoption / governance / tooling 分类任务。
+- 每个 task 记录以 `Protocol: v2`、`Tooling: mcp | repo-native (client=<runtime> <version>, date=<YYYY-MM-DD>)` 与 tier 开头。
+- 多文件或影响契约的改动必须先设计；仅单文件低风险或非权威文档可走 T1。V1 实施严格按 ARCH-001 的 PR-1 至 PR-4 顺序推进；前一阶段契约测试未全绿前禁止进入下一阶段。
+- 记录精确命令、cwd、UTC 起止时间、exit code、expected exit code、环境、结果与摘要；`result` 比较 exit_code 与 expected_exit_code。
+- 使用 BTAE 参考中的 canonical JSON manifest 指纹化输入；evidence 记录自身与包含它的 task 记录不得进入自己的 input_manifest。
+- 产物保存在仓库内持久路径；`/tmp` 或会话本地文件标记 `ephemeral: true`，且不得单独支撑门禁。
+- 不得代替仓库所有者写 `approved`、签署批准或把 evidence 标为 `valid`。Design 在记录到人工或 CI 批准前保持 `draft`；evidence validity 独立于 result。
+- 保持设计、实现、验证与证据四种状态分离。
+
+## Conventions
+
+- Entity IDs 遵循 BTAE：`SPEC-001`、`ARCH-001`、`TASK-NNN`、`CHANGE-NNN`、`EVIDENCE-NNN`、`ADR-NNN`；移动文件不得改变身份。ID 须在标题或 `key: ID` 行声明。
+- 计划与 task 记录存放于 `docs/tasks/`，架构/设计存放于 `docs/architecture/`，证据存放于 `docs/evidence/`；创建前先复用。
+- Commit 范围仅限本任务声明的文件；禁止 `git add -A`；提交未知或越界工作前先获得所有者确认。
