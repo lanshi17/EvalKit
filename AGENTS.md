@@ -19,13 +19,13 @@ Scope: 本仓库是 EvalKit 的实现仓库——面向多项目复用的通用 
 | Authority charter | [AGENTS.md](AGENTS.md) | Agent 入口与仓库规则。 |
 | V1 spec | [SPEC.md](SPEC.md) | V1 可观察行为、契约与验收条件。 |
 | Architecture baseline | [ARCH-001](docs/architecture/ARCH-001-evalkit-v1.md) | 所有者提供的 V1.0 设计基线；按 PR-1 至 PR-4 顺序实施。 |
-| Task records | [docs/tasks/](docs/tasks/) | 初始化 [TASK-001](docs/tasks/TASK-001-bootstrap.md)、PR-1 [TASK-002](docs/tasks/TASK-002-pr1-core.md)、PR-2 [TASK-003](docs/tasks/TASK-003-pr2-runner-ledger.md)、PR-3 [TASK-004](docs/tasks/TASK-004-pr3-plugins.md)。 |
-| Evidence | [docs/evidence/](docs/evidence/) | 初始化 [EVIDENCE-001](docs/evidence/EVIDENCE-001-bootstrap.md)、PR-1 [EVIDENCE-003](docs/evidence/EVIDENCE-003-pr1-core.md)、PR-2 [EVIDENCE-005](docs/evidence/EVIDENCE-005-pr2-runner-ledger.md)、PR-3 [EVIDENCE-007](docs/evidence/EVIDENCE-007-pr3-plugins.md)。 |
-| Implementation | [evalkit/](evalkit/) | PR-1 core kernel（contracts / errors / hashing / decorators / registry）、PR-2 执行/账本（runner / ledger）与 PR-3 官方领域插件（plugins / rag_qa、plugins / ie）；PR-4 尚未创建，不要提前建立空壳目录。 |
+| Task records | [docs/tasks/](docs/tasks/) | 初始化 [TASK-001](docs/tasks/TASK-001-bootstrap.md)、PR-1 [TASK-002](docs/tasks/TASK-002-pr1-core.md)、PR-2 [TASK-003](docs/tasks/TASK-003-pr2-runner-ledger.md)、PR-3 [TASK-004](docs/tasks/TASK-004-pr3-plugins.md)、PR-4 [TASK-005](docs/tasks/TASK-005-pr4-slurm.md)。 |
+| Evidence | [docs/evidence/](docs/evidence/) | 初始化 [EVIDENCE-001](docs/evidence/EVIDENCE-001-bootstrap.md)、PR-1 [EVIDENCE-003](docs/evidence/EVIDENCE-003-pr1-core.md)、PR-2 [EVIDENCE-005](docs/evidence/EVIDENCE-005-pr2-runner-ledger.md)、PR-3 [EVIDENCE-007](docs/evidence/EVIDENCE-007-pr3-plugins.md)、PR-4 [EVIDENCE-010](docs/evidence/EVIDENCE-010-pr4-slurm.md)。 |
+| Implementation | [evalkit/](evalkit/) | PR-1 core kernel（contracts / errors / hashing / decorators / registry）、PR-2 执行/账本（runner / ledger）、PR-3 官方领域插件（plugins / rag_qa、plugins / ie）与 PR-4 独立算力扩展（runtime_slurm）；不要提前建立空壳目录。 |
 
 ## Authoritative commands
 
-PR-1 至 PR-3 已添加 Python 包配置、契约/e2e 测试命令与 `evalkit.components` 插件 entry points；尚无 CI、类型检查或 lint 配置。不要凭空发明未配置的命令。文档类改动从仓库根目录运行 BTAE 文档检查器：
+PR-1 至 PR-4 已添加 Python 包配置、契约/e2e 测试命令与 `evalkit.components` 插件 entry points；`runtime_slurm` 作为独立可选扩展（`evalkit[slurm]` / `evalkit[runtime_slurm]`）注册，安装和使用 core + plugins 不要求 Slurm 环境。尚无 CI、类型检查或 lint 配置。不要凭空发明未配置的命令。文档类改动从仓库根目录运行 BTAE 文档检查器：
 
 | Purpose | Command |
 | --- | --- |
@@ -40,7 +40,7 @@ PR-1 至 PR-3 已添加 Python 包配置、契约/e2e 测试命令与 `evalkit.c
 ## Boundaries
 
 - Protected paths（修改或删除前需仓库所有者明确批准）：`LICENSE`、`.gitignore`，以及后续建立的契约/schema 文件。
-- Core 纯净边界：`core` 内不得出现任何领域导入或领域词汇（rag_qa、ie、plugins、slurm）；通过 AST 契约门禁验证。
+- Core 纯净边界：`core` 内不得出现任何领域导入或领域词汇（rag_qa、ie、plugins、slurm / runtime_slurm、sbatch、squeue、scancel）；通过 AST 契约门禁验证。
 - 锁定规则：修改 core 契约、Manifest schema 或插件输出契约属于契约变更（至少 T2；T3 需要 ADR），必须在同一改动中更新 SPEC 与架构文档。
 - Forbidden operations：仓库内写入密钥、破坏性 git 命令、访问生产数据、超出任务范围的网络副作用。
 - Protected CI：当前无 CI 配置；后续若加入受保护 workflow，不得擅自编辑，应给出补丁提案并将检查标为 `local-only`。
