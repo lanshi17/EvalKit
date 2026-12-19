@@ -1,0 +1,127 @@
+"""Pydantic v2 data-flow and manifest contracts for EvalKit core."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .errors import DigestMismatchError
+
+Status = Literal["ok", "partial", "failed", "timeout"]
+Direction = Literal["maximize", "minimize"]
+MissingPolicy = Literal["nan", "zero", "skip", "error"]
+Aggregation = Literal["mean", "micro_f1", "macro_f1", "weighted_mean"]
+
+SCHEMA_VERSION = "1.0.0"
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _FrozenStrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ArtifactRef(_FrozenStrictModel):
+    artifact_id: str = Field(pattern=r"^[a-z0-9_.-]+$")
+    version: str = Field(pattern=r"^\d+\.\d+\.\d+$")
+    digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    schema_version: str = SCHEMA_VERSION
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_digest_fail_closed(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "digest" in data:
+            digest = data["digest"]
+            if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+                raise DigestMismatchError(
+                    "ArtifactRef.digest must match 'sha256:<64 lowercase hex characters>'",
+                    expected=None,
+                    actual=digest if isinstance(digest, str) else repr(digest),
+                )
+        return data
+
+
+class Sample(_StrictModel):
+    sample_id: str
+    input: dict[str, Any]
+    reference: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExecutionRecord(_StrictModel):
+    schema_version: str = SCHEMA_VERSION
+    run_id: str
+    sample_id: str
+    test_ref: ArtifactRef
+    status: Status
+    prediction: dict[str, Any] = Field(default_factory=dict)
+    trace_ref: str | None = None
+    usage: dict[str, float] = Field(default_factory=dict)
+    latency_ms: float | None = None
+    error: dict[str, Any] | None = None
+
+
+class EvaluationRecord(_StrictModel):
+    schema_version: str = SCHEMA_VERSION
+    sample_id: str
+    dataset_ref: ArtifactRef
+    execution_ref: ArtifactRef
+    input: dict[str, Any]
+    reference: dict[str, Any] | None = None
+    prediction: dict[str, Any]
+    status: Status
+
+
+class MetricSpec(_FrozenStrictModel):
+    metric_id: str
+    version: str
+    direction: Direction
+    value_range: tuple[float, float] = (0.0, 1.0)
+    missing_policy: MissingPolicy = "skip"
+    aggregation: Aggregation = "mean"
+
+
+class MetricResult(_StrictModel):
+    metric_ref: ArtifactRef
+    sample_id: str
+    status: Literal["ok", "skipped", "error"]
+    score: float | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class RunManifest(_FrozenStrictModel):
+    run_id: str
+    created_at: datetime
+    seed: int
+    benchmark_id: str
+    dataset: ArtifactRef
+    test: ArtifactRef
+    evaluators: list[ArtifactRef]
+    metrics: list[ArtifactRef]
+    target_fingerprint: str
+    runtime_name: Literal["local", "mp", "slurm"]
+    runtime_config_digest: str
+    env_digest: str
+    judge_config: dict[str, Any] | None = None
+
+
+__all__ = [
+    "Aggregation",
+    "ArtifactRef",
+    "Direction",
+    "EvaluationRecord",
+    "ExecutionRecord",
+    "MetricResult",
+    "MetricSpec",
+    "MissingPolicy",
+    "RunManifest",
+    "SCHEMA_VERSION",
+    "Sample",
+    "Status",
+]

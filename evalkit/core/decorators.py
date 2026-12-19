@@ -1,0 +1,132 @@
+"""Registration decorators that keep decorated callables directly usable."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any, Callable, TypeVar
+
+from .contracts import Aggregation, ArtifactRef, Direction, MetricSpec, MissingPolicy
+from .errors import SchemaError
+from .hashing import sha256_callable
+from .registry import ComponentKind, ComponentRegistry, default_registry
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+def _normalize_metric_ref(item: ArtifactRef | Callable[..., Any]) -> ArtifactRef:
+    if isinstance(item, ArtifactRef):
+        return item
+    if callable(item):
+        ref = getattr(item, "__evalkit_ref__", None)
+        if isinstance(ref, ArtifactRef):
+            return ref
+    raise SchemaError(
+        "evaluator metrics must be decorated metric callables or ArtifactRef values"
+    )
+
+
+def _apply(
+    kind: ComponentKind,
+    func: F,
+    artifact_id: str,
+    version: str,
+    registry: ComponentRegistry | None,
+    metadata: dict[str, Any],
+) -> F:
+    if not callable(func):
+        raise SchemaError(f"@{kind} can only decorate callables")
+    ref = ArtifactRef(
+        artifact_id=artifact_id,
+        version=version,
+        digest=sha256_callable(func),
+    )
+    active_registry = registry if registry is not None else default_registry
+    record = active_registry.register(kind, ref, func, metadata=metadata)
+    setattr(func, "__evalkit_ref__", record.ref)
+    setattr(func, "__evalkit_kind__", record.kind)
+    setattr(func, "__evalkit_metadata__", dict(record.metadata))
+    return func
+
+
+def dataset(
+    artifact_id: str,
+    version: str = "1.0.0",
+    *,
+    registry: ComponentRegistry | None = None,
+) -> Callable[[F], F]:
+    def decorator(func: F) -> F:
+        return _apply("dataset", func, artifact_id, version, registry, {})
+
+    return decorator
+
+
+def test(
+    artifact_id: str,
+    version: str = "1.0.0",
+    *,
+    registry: ComponentRegistry | None = None,
+) -> Callable[[F], F]:
+    def decorator(func: F) -> F:
+        return _apply("test", func, artifact_id, version, registry, {})
+
+    return decorator
+
+
+def metric(
+    artifact_id: str,
+    version: str = "1.0.0",
+    *,
+    direction: Direction = "maximize",
+    value_range: tuple[float, float] = (0.0, 1.0),
+    missing_policy: MissingPolicy = "skip",
+    aggregation: Aggregation = "mean",
+    registry: ComponentRegistry | None = None,
+) -> Callable[[F], F]:
+    spec = MetricSpec(
+        metric_id=artifact_id,
+        version=version,
+        direction=direction,
+        value_range=value_range,
+        missing_policy=missing_policy,
+        aggregation=aggregation,
+    )
+
+    def decorator(func: F) -> F:
+        return _apply("metric", func, artifact_id, version, registry, {"spec": spec})
+
+    return decorator
+
+
+def evaluator(
+    artifact_id: str,
+    version: str = "1.0.0",
+    *,
+    metrics: Sequence[Callable[..., Any] | ArtifactRef] = (),
+    registry: ComponentRegistry | None = None,
+) -> Callable[[F], F]:
+    metric_refs = tuple(_normalize_metric_ref(item) for item in metrics)
+
+    def decorator(func: F) -> F:
+        return _apply("evaluator", func, artifact_id, version, registry, {"metrics": metric_refs})
+
+    return decorator
+
+
+def aggregator(
+    artifact_id: str,
+    version: str = "1.0.0",
+    *,
+    registry: ComponentRegistry | None = None,
+    **options: Any,
+) -> Callable[[F], F]:
+    def decorator(func: F) -> F:
+        return _apply("aggregator", func, artifact_id, version, registry, {"options": dict(options)})
+
+    return decorator
+
+
+# Let test modules import the `test` decorator without pytest collecting it.
+setattr(test, "__test__", False)
+
+
+__all__ = ["aggregator", "dataset", "evaluator", "metric", "test"]

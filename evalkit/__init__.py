@@ -1,0 +1,50 @@
+"""EvalKit public core API (PR-1)."""
+
+from .core import (
+    ArtifactNotFoundError,
+    ArtifactRef,
+    ComponentRecord,
+    ComponentRegistry,
+    DigestMismatchError,
+    EvalKitError,
+    EvaluationRecord,
+    ExecutionRecord,
+    MetricResult,
+    MetricSpec,
+    RegistryConflictError,
+    RunManifest,
+    Sample,
+    SchemaError,
+    VersionLockError,
+    aggregator,
+    dataset,
+    evaluator,
+    metric,
+    test,
+)
+
+__version__ = "1.0.0"
+
+__all__ = [
+    "ArtifactNotFoundError",
+    "ArtifactRef",
+    "ComponentRecord",
+    "ComponentRegistry",
+    "DigestMismatchError",
+    "EvalKitError",
+    "EvaluationRecord",
+    "ExecutionRecord",
+    "MetricResult",
+    "MetricSpec",
+    "RegistryConflictError",
+    "RunManifest",
+    "Sample",
+    "SchemaError",
+    "VersionLockError",
+    "aggregator",
+    "dataset",
+    "evaluator",
+    "metric",
+    "test",
+    "__version__",
+]
