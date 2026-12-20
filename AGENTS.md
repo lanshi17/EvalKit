@@ -17,10 +17,12 @@ Scope: 本仓库是 EvalKit 的实现仓库——面向多项目复用的通用 
 | Area | Path | Notes |
 | --- | --- | --- |
 | Authority charter | [AGENTS.md](AGENTS.md) | Agent 入口与仓库规则。 |
+| Project overview | [README.md](README.md) | 项目介绍、能力概览与快速入口。 |
+| Usage guide | [docs/USAGE.md](docs/USAGE.md) | 安装、CLI/Python 教程、插件扩展、Slurm 与排障指南。 |
 | V1 spec | [SPEC.md](SPEC.md) | V1 可观察行为、契约与验收条件。 |
 | Architecture baseline | [ARCH-001](docs/architecture/ARCH-001-evalkit-v1.md) | 所有者提供的 V1.0 设计基线；按 PR-1 至 PR-4 顺序实施。 |
-| Task records | [docs/tasks/](docs/tasks/) | 初始化 [TASK-001](docs/tasks/TASK-001-bootstrap.md)、PR-1 [TASK-002](docs/tasks/TASK-002-pr1-core.md)、PR-2 [TASK-003](docs/tasks/TASK-003-pr2-runner-ledger.md)、PR-3 [TASK-004](docs/tasks/TASK-004-pr3-plugins.md)、PR-4 [TASK-005](docs/tasks/TASK-005-pr4-slurm.md)、PR-5 [TASK-006](docs/tasks/TASK-006-pr5-cli.md)。 |
-| Evidence | [docs/evidence/](docs/evidence/) | 初始化 [EVIDENCE-001](docs/evidence/EVIDENCE-001-bootstrap.md)、PR-1 [EVIDENCE-003](docs/evidence/EVIDENCE-003-pr1-core.md)、PR-2 [EVIDENCE-005](docs/evidence/EVIDENCE-005-pr2-runner-ledger.md)、PR-3 [EVIDENCE-007](docs/evidence/EVIDENCE-007-pr3-plugins.md)、PR-4 [EVIDENCE-010](docs/evidence/EVIDENCE-010-pr4-slurm.md)、PR-5 [EVIDENCE-013](docs/evidence/EVIDENCE-013-pr5-cli.md)。 |
+| Task records | [docs/tasks/](docs/tasks/) | 初始化 [TASK-001](docs/tasks/TASK-001-bootstrap.md)、PR-1 [TASK-002](docs/tasks/TASK-002-pr1-core.md)、PR-2 [TASK-003](docs/tasks/TASK-003-pr2-runner-ledger.md)、PR-3 [TASK-004](docs/tasks/TASK-004-pr3-plugins.md)、PR-4 [TASK-005](docs/tasks/TASK-005-pr4-slurm.md)、PR-5 [TASK-006](docs/tasks/TASK-006-pr5-cli.md)、文档 [TASK-007](docs/tasks/TASK-007-usage-docs.md)。 |
+| Evidence | [docs/evidence/](docs/evidence/) | 初始化 [EVIDENCE-001](docs/evidence/EVIDENCE-001-bootstrap.md)、PR-1 [EVIDENCE-003](docs/evidence/EVIDENCE-003-pr1-core.md)、PR-2 [EVIDENCE-005](docs/evidence/EVIDENCE-005-pr2-runner-ledger.md)、PR-3 [EVIDENCE-007](docs/evidence/EVIDENCE-007-pr3-plugins.md)、PR-4 [EVIDENCE-010](docs/evidence/EVIDENCE-010-pr4-slurm.md)、PR-5 [EVIDENCE-013](docs/evidence/EVIDENCE-013-pr5-cli.md)、文档 [EVIDENCE-016](docs/evidence/EVIDENCE-016-usage-docs.md)。 |
 | Implementation | [evalkit/](evalkit/) | PR-1 core kernel（contracts / errors / hashing / decorators / registry）、PR-2 执行/账本（runner / ledger）、PR-3 官方领域插件（plugins / rag_qa、plugins / ie）、PR-4 独立算力扩展（runtime_slurm）与 PR-5 最小 CLI（cli / main.py）；不要提前建立空壳目录。 |
 
 ## Authoritative commands
