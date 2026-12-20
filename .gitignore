@@ -151,6 +151,7 @@ activemq-data/
 
 # Environments
 .env
+.env.local
 .envrc
 .venv
 env/
@@ -207,6 +208,9 @@ cython_debug/
 # .vscode/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
+
+# EvalKit runtime output
+.evalkit/
 
 # Ruff stuff:
 .ruff_cache/

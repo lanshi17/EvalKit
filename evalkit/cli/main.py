@@ -1,0 +1,737 @@
+"""Minimal EvalKit CLI orchestrating core, plugins, ledger, and Slurm runtime."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import runpy
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from evalkit.core import (
+    ArtifactRef,
+    COMPONENT_KINDS,
+    ComponentRecord,
+    ComponentRegistry,
+    ExperimentLedger,
+    LocalRunner,
+    MultiprocessingRunner,
+    eval_run,
+    re_eval,
+)
+from evalkit.core.errors import EvalKitError
+from evalkit.runtime_slurm import SlurmConfig, SlurmRunner
+
+DEFAULT_OUTPUT_DIR = ".evalkit/runs"
+
+
+class CliError(Exception):
+    """Expected command-line usage or orchestration failure."""
+
+
+def _emit(payload: Mapping[str, Any], *, stream: Any = None) -> None:
+    target = stream if stream is not None else sys.stdout
+    target.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+    target.write("\n")
+    target.flush()
+
+
+def _emit_error(message: str, *, error_type: str = "CliError") -> None:
+    _emit(
+        {
+            "status": "error",
+            "error": {"type": error_type, "message": message},
+        },
+        stream=sys.stderr,
+    )
+
+
+def _parse_int_list(args: argparse.Namespace) -> list[int]:
+    tokens: list[str] = []
+    raw_seeds = getattr(args, "seeds", None) or []
+    if isinstance(raw_seeds, str):
+        raw_seeds = [raw_seeds]
+    for item in raw_seeds:
+        group = item if isinstance(item, (list, tuple)) else [item]
+        for value in group:
+            tokens.extend(part for part in str(value).split(",") if part.strip())
+    if getattr(args, "seed", None) is not None:
+        tokens.append(str(args.seed))
+    if not tokens:
+        tokens = ["42"]
+    seeds: list[int] = []
+    for token in tokens:
+        try:
+            seeds.append(int(token))
+        except ValueError as exc:
+            raise CliError(f"Invalid seed value: {token!r}") from exc
+    return seeds
+
+
+def _parse_json_object(raw: str | None, label: str) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    candidate = Path(raw)
+    text = (
+        candidate.read_text(encoding="utf-8")
+        if raw.strip() and candidate.is_file()
+        else raw
+    )
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CliError(f"{label} must be valid JSON: {exc}") from exc
+    if not isinstance(value, dict):
+        raise CliError(f"{label} must be a JSON object")
+    return value
+
+
+def _build_registry(
+    *,
+    script: str | None,
+) -> tuple[ComponentRegistry, dict[str, Any], set[tuple[str, str, str]]]:
+    registry = ComponentRegistry()
+    registry.discover_entry_points()
+    namespace: dict[str, Any] = {}
+    script_components: set[tuple[str, str, str]] = set()
+    if script is None:
+        return registry, namespace, script_components
+    path = Path(script)
+    if not path.is_file():
+        raise CliError(f"Script not found: {path}")
+    namespace = runpy.run_path(str(path), run_name="__evalkit_cli_script__")
+    for value in namespace.values():
+        ref = getattr(value, "__evalkit_ref__", None)
+        kind = getattr(value, "__evalkit_kind__", None)
+        if (
+            isinstance(ref, ArtifactRef)
+            and kind in COMPONENT_KINDS
+            and callable(value)
+        ):
+            metadata = getattr(value, "__evalkit_metadata__", None) or {}
+            registry.register(kind, ref, value, metadata=dict(metadata))
+            script_components.add((kind, ref.artifact_id, ref.version))
+    return registry, namespace, script_components
+
+
+def _prefix_matches(artifact_id: str, plugin: str) -> bool:
+    return (
+        artifact_id == plugin
+        or artifact_id.startswith(f"{plugin}_")
+        or artifact_id.startswith(f"{plugin}.")
+    )
+
+
+def _candidate_records(
+    registry: ComponentRegistry,
+    kind: str,
+    *,
+    plugin: str | None = None,
+    mode: str | None = None,
+    version: str | None = None,
+    script_components: set[tuple[str, str, str]] | None = None,
+    script_only: bool = False,
+) -> list[ComponentRecord]:
+    candidates = [
+        record
+        for record in registry.components()
+        if record.kind == kind
+    ]
+    if plugin is not None:
+        candidates = [
+            record
+            for record in candidates
+            if _prefix_matches(record.ref.artifact_id, plugin)
+        ]
+    if script_only and script_components:
+        candidates = [
+            record
+            for record in candidates
+            if (kind, record.ref.artifact_id, record.ref.version)
+            in script_components
+        ]
+    if version is not None:
+        candidates = [
+            record
+            for record in candidates
+            if record.ref.version == version
+        ]
+    if kind == "evaluator" and mode and mode not in (
+        "local",
+        "mp",
+        "slurm",
+    ):
+        mode_tokens = {mode, mode.replace("_only", "")}
+        mode_tokens = {token for token in mode_tokens if token}
+        matching = [
+            record
+            for record in candidates
+            if any(
+                token in record.ref.artifact_id
+                for token in mode_tokens
+            )
+        ]
+        if matching:
+            candidates = matching
+    return candidates
+
+
+def _resolve_named_record(
+    registry: ComponentRegistry,
+    artifact_id: str,
+    kind: str,
+    version: str | None = None,
+) -> ComponentRecord:
+    try:
+        return registry.resolve_ref(
+            artifact_id,
+            version,
+            kind=kind,  # type: ignore[arg-type]
+        )
+    except EvalKitError as exc:
+        raise CliError(str(exc)) from exc
+
+
+def _select_record(
+    registry: ComponentRegistry,
+    kind: str,
+    *,
+    name: str | None = None,
+    version: str | None = None,
+    plugin: str | None = None,
+    mode: str | None = None,
+    script_components: set[tuple[str, str, str]],
+) -> ComponentRecord:
+    if name is not None:
+        return _resolve_named_record(
+            registry,
+            name,
+            kind,
+            version,
+        )
+    candidates = _candidate_records(
+        registry,
+        kind,
+        plugin=plugin,
+        mode=mode,
+        version=version,
+        script_components=script_components,
+    )
+    if plugin is None and script_components:
+        script_candidates = _candidate_records(
+            registry,
+            kind,
+            mode=mode,
+            version=version,
+            script_components=script_components,
+            script_only=True,
+        )
+        if script_candidates:
+            candidates = script_candidates
+    if len(candidates) == 1:
+        record = candidates[0]
+        return _resolve_named_record(
+            registry,
+            record.ref.artifact_id,
+            kind,
+            record.ref.version,
+        )
+    available = sorted(
+        record.ref.artifact_id for record in candidates
+    )
+    if not candidates:
+        raise CliError(
+            f"No {kind} component found"
+            + (f" for plugin {plugin!r}" if plugin else "")
+            + (f" in mode {mode!r}" if mode else "")
+        )
+    raise CliError(
+        f"Ambiguous {kind} component; pass an explicit id. Available: {available}"
+    )
+
+
+def _target_from_namespace(namespace: Mapping[str, Any]) -> Any:
+    if "target" in namespace:
+        return namespace["target"]
+    if "TARGET" in namespace:
+        return namespace["TARGET"]
+    builder = namespace.get("build_target") or namespace.get("make_target")
+    if callable(builder):
+        return builder()
+    return None
+
+
+def _slurm_config_from_args(args: argparse.Namespace) -> SlurmConfig:
+    raw_config = getattr(args, "slurm_config", None)
+    if raw_config is not None:
+        parsed = _parse_json_object(raw_config, "slurm-config")
+        try:
+            return SlurmConfig.from_mapping(parsed or {})
+        except EvalKitError as exc:
+            raise CliError(str(exc)) from exc
+    try:
+        return SlurmConfig(
+            partition=args.partition,
+            account=args.account,
+            qos=args.qos,
+            cpus_per_task=args.cpus_per_task,
+            mem=args.mem,
+            gpus=args.gpus,
+            time_limit=args.time_limit,
+            array_max_concurrency=args.array_max_concurrency,
+            workdir=args.workdir or ".",
+        )
+    except Exception as exc:  # noqa: BLE001 - pydantic validation errors are usage errors
+        raise CliError(f"Invalid Slurm configuration: {exc}") from exc
+
+
+def _build_runner(
+    args: argparse.Namespace,
+) -> tuple[Any, dict[str, Any] | None]:
+    mode_value = getattr(args, "mode", "e2e")
+    runtime = getattr(args, "runtime", "local")
+    if mode_value in ("local", "mp", "slurm"):
+        runtime = mode_value
+    if getattr(args, "slurm", False):
+        runtime = "slurm"
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run and runtime != "slurm":
+        raise CliError("--dry-run requires --slurm")
+    if runtime == "slurm":
+        config = _slurm_config_from_args(args)
+        runner = SlurmRunner(
+            config=config,
+            dry_run=dry_run,
+        )
+        return runner, {
+            "dry_run": dry_run,
+            "config": config.summary(),
+            "config_digest": config.config_digest(),
+        }
+    if runtime == "mp":
+        return (
+            MultiprocessingRunner(
+                concurrency=args.concurrency,
+            ),
+            None,
+        )
+    return (
+        LocalRunner(
+            concurrency=args.concurrency,
+        ),
+        None,
+    )
+
+
+def _domain_mode(mode_value: str) -> str | None:
+    return None if mode_value in ("local", "mp", "slurm") else mode_value
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    seeds = _parse_int_list(args)
+    output_dir = Path(args.output_dir)
+    ledger = ExperimentLedger(output_dir)
+    domain_mode = _domain_mode(args.mode)
+    previous_mode = os.environ.get("EVALKIT_CLI_MODE")
+    if domain_mode is not None:
+        os.environ["EVALKIT_CLI_MODE"] = domain_mode
+    try:
+        registry, namespace, script_components = _build_registry(
+            script=args.script,
+        )
+        dataset_record = _select_record(
+            registry,
+            "dataset",
+            name=args.dataset,
+            version=args.dataset_version,
+            script_components=script_components,
+        )
+        test_record = _select_record(
+            registry,
+            "test",
+            name=args.test,
+            version=args.test_version,
+            plugin=args.plugin,
+            script_components=script_components,
+        )
+        evaluator_record = _select_record(
+            registry,
+            "evaluator",
+            name=args.evaluator,
+            version=args.evaluator_version,
+            plugin=args.plugin,
+            mode=domain_mode,
+            script_components=script_components,
+        )
+        runner, slurm_info = _build_runner(args)
+        judge_config = _parse_json_object(args.judge_config, "judge-config")
+        target = _target_from_namespace(namespace)
+        result = eval_run(
+            dataset=dataset_record.ref,
+            test=test_record.ref,
+            evaluator=evaluator_record.ref,
+            target=target,
+            seeds=seeds,
+            benchmark_id=args.benchmark_id,
+            runner=runner,
+            ledger=ledger,
+            registry=registry,
+            strict_lock=args.strict_lock,
+            run_id=args.run_id,
+            judge_config=judge_config,
+            target_fingerprint=args.target_fingerprint,
+        )
+    finally:
+        if domain_mode is not None:
+            if previous_mode is None:
+                os.environ.pop("EVALKIT_CLI_MODE", None)
+            else:
+                os.environ["EVALKIT_CLI_MODE"] = previous_mode
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "command": "run",
+        "run_id": result.run_id,
+        "run_ids": list(result.run_ids),
+        "manifest": result.manifest.model_dump(mode="json"),
+        "manifest_path": str(
+            ledger.run_dir(result.run_id) / "manifest.json"
+        ),
+        "summary": result.summary(),
+        "metric_results": [
+            item.model_dump(mode="json") for item in result.metric_results
+        ],
+    }
+    if slurm_info is not None:
+        script_path = getattr(runner, "last_script_path", None)
+        slurm_payload = {
+            **slurm_info,
+            "script_path": str(script_path) if script_path else None,
+            "script": (
+                script_path.read_text(encoding="utf-8")
+                if slurm_info["dry_run"] and script_path is not None
+                else None
+            ),
+        }
+        payload["slurm"] = slurm_payload
+    _emit(payload)
+    return 0
+
+
+def _evaluator_metric_refs(record: ComponentRecord) -> tuple[ArtifactRef, ...]:
+    raw = record.metadata.get("metrics") if record.metadata else ()
+    if raw is None:
+        return ()
+    return tuple(item for item in raw if isinstance(item, ArtifactRef))
+
+
+def _declares_metrics(
+    record: ComponentRecord,
+    metric_ids: Sequence[str],
+    metric_version: str | None,
+) -> bool:
+    declared = _evaluator_metric_refs(record)
+    for metric_id in metric_ids:
+        if not any(
+            ref.artifact_id == metric_id
+            and (metric_version is None or ref.version == metric_version)
+            for ref in declared
+        ):
+            return False
+    return True
+
+
+def _select_reeval_evaluators(
+    args: argparse.Namespace,
+    registry: ComponentRegistry,
+    script_components: set[tuple[str, str, str]],
+) -> list[ComponentRecord]:
+    if args.evaluator:
+        records = [
+            _resolve_named_record(
+                registry,
+                artifact_id,
+                "evaluator",
+                args.evaluator_version,
+            )
+            for artifact_id in args.evaluator
+        ]
+    else:
+        candidates = _candidate_records(
+            registry,
+            "evaluator",
+            plugin=args.plugin,
+            mode=args.mode,
+            version=args.evaluator_version,
+            script_components=script_components,
+        )
+        if args.plugin is None and script_components:
+            script_candidates = _candidate_records(
+                registry,
+                "evaluator",
+                mode=args.mode,
+                version=args.evaluator_version,
+                script_components=script_components,
+                script_only=True,
+            )
+            if script_candidates:
+                candidates = script_candidates
+        if args.metric:
+            metric_candidates = [
+                candidate
+                for candidate in candidates
+                if _declares_metrics(
+                    candidate,
+                    args.metric,
+                    args.metric_version,
+                )
+            ]
+            if metric_candidates:
+                candidates = metric_candidates
+        if len(candidates) == 1:
+            record = candidates[0]
+            records = [
+                _resolve_named_record(
+                    registry,
+                    record.ref.artifact_id,
+                    "evaluator",
+                    record.ref.version,
+                )
+            ]
+        elif not candidates:
+            raise CliError(
+                "No evaluator component found"
+                + (
+                    f" for plugin {args.plugin!r}"
+                    if args.plugin
+                    else ""
+                )
+            )
+        else:
+            raise CliError(
+                "Ambiguous evaluator component; pass --evaluator"
+            )
+    if args.metric:
+        for record in records:
+            if not _declares_metrics(
+                record,
+                args.metric,
+                args.metric_version,
+            ):
+                raise CliError(
+                    f"Evaluator {record.ref.artifact_id!r} does not declare "
+                    f"requested metric version(s)"
+                )
+    return records
+
+
+def _cmd_re_eval(args: argparse.Namespace) -> int:
+    output_dir = Path(args.output_dir)
+    ledger = ExperimentLedger(output_dir)
+    domain_mode = _domain_mode(args.mode)
+    previous_mode = os.environ.get("EVALKIT_CLI_MODE")
+    if domain_mode is not None:
+        os.environ["EVALKIT_CLI_MODE"] = domain_mode
+    try:
+        registry, _namespace, script_components = _build_registry(
+            script=args.script,
+        )
+        evaluator_records = _select_reeval_evaluators(
+            args,
+            registry,
+            script_components,
+        )
+        result = re_eval(
+            args.run_id,
+            [record.target for record in evaluator_records],
+            strict_lock=args.strict_lock,
+            ledger=ledger,
+            registry=registry,
+            new_run_id=args.new_run_id,
+        )
+    finally:
+        if domain_mode is not None:
+            if previous_mode is None:
+                os.environ.pop("EVALKIT_CLI_MODE", None)
+            else:
+                os.environ["EVALKIT_CLI_MODE"] = previous_mode
+    payload = {
+        "status": "ok",
+        "command": "re-eval",
+        "run_id": result.run_id,
+        "reeval_of": result.reeval_of,
+        "manifest": result.manifest.model_dump(mode="json"),
+        "manifest_path": str(
+            ledger.run_dir(result.run_id) / "manifest.json"
+        ),
+        "summary": result.summary(),
+        "metric_results": [
+            item.model_dump(mode="json") for item in result.metric_results
+        ],
+    }
+    _emit(payload)
+    return 0
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    output_dir = Path(args.output_dir)
+    ledger = ExperimentLedger(output_dir)
+    comparison = ledger.compare(
+        list(args.run_ids),
+        strict_lock=args.strict_lock,
+    )
+    payload = {
+        "status": "ok",
+        "command": "compare",
+        **comparison.as_dict(),
+    }
+    _emit(payload)
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    output_dir = Path(args.output_dir)
+    ledger = ExperimentLedger(output_dir)
+    registry, _namespace, _script_components = _build_registry(
+        script=args.script,
+    )
+    manifest, executions, evaluations, metric_results = ledger.verify_run(
+        args.run_id,
+        strict_lock=True,
+        registry=registry,
+    )
+    payload = {
+        "status": "ok",
+        "command": "verify",
+        "run_id": args.run_id,
+        "manifest": manifest.model_dump(mode="json"),
+        "manifest_path": str(
+            ledger.run_dir(args.run_id) / "manifest.json"
+        ),
+        "execution_count": len(executions),
+        "evaluation_count": len(evaluations),
+        "metric_result_count": len(metric_results),
+    }
+    _emit(payload)
+    return 0
+
+
+def _add_common_output(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--output-dir",
+        default=DEFAULT_OUTPUT_DIR,
+        help="Directory containing per-run experiment folders.",
+    )
+
+
+def _add_slurm_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--slurm", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--partition", default="default")
+    parser.add_argument("--account", default=None)
+    parser.add_argument("--qos", default=None)
+    parser.add_argument("--cpus-per-task", type=int, default=1)
+    parser.add_argument("--mem", default="4G")
+    parser.add_argument("--gpus", type=int, default=0)
+    parser.add_argument("--time-limit", default="01:00:00")
+    parser.add_argument("--array-max-concurrency", type=int, default=1)
+    parser.add_argument("--workdir", default=None)
+    parser.add_argument("--slurm-config", default=None)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="evalkit")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser("run")
+    run_parser.add_argument("--plugin", default=None)
+    run_parser.add_argument("--script", default=None)
+    run_parser.add_argument("--mode", default="e2e")
+    run_parser.add_argument(
+        "--runtime",
+        choices=("local", "mp"),
+        default="local",
+    )
+    run_parser.add_argument("--seed", type=int, default=None)
+    run_parser.add_argument(
+        "--seeds",
+        nargs="+",
+        action="extend",
+        default=None,
+    )
+    run_parser.add_argument("--concurrency", type=int, default=1)
+    run_parser.add_argument("--strict-lock", action="store_true")
+    run_parser.add_argument("--run-id", default=None)
+    run_parser.add_argument("--benchmark-id", default="cli")
+    run_parser.add_argument("--dataset", default=None)
+    run_parser.add_argument("--dataset-version", default=None)
+    run_parser.add_argument("--test", default=None)
+    run_parser.add_argument("--test-version", default=None)
+    run_parser.add_argument("--evaluator", default=None)
+    run_parser.add_argument("--evaluator-version", default=None)
+    run_parser.add_argument("--judge-config", default=None)
+    run_parser.add_argument("--target-fingerprint", default=None)
+    _add_common_output(run_parser)
+    _add_slurm_options(run_parser)
+    run_parser.set_defaults(handler=_cmd_run)
+
+    reeval_parser = subparsers.add_parser("re-eval")
+    reeval_parser.add_argument("run_id")
+    reeval_parser.add_argument("--plugin", default=None)
+    reeval_parser.add_argument("--script", default=None)
+    reeval_parser.add_argument("--mode", default="e2e")
+    reeval_parser.add_argument(
+        "--evaluator",
+        action="append",
+        default=None,
+    )
+    reeval_parser.add_argument("--evaluator-version", default=None)
+    reeval_parser.add_argument(
+        "--metric",
+        action="append",
+        default=None,
+    )
+    reeval_parser.add_argument("--metric-version", default=None)
+    reeval_parser.add_argument("--strict-lock", action="store_true")
+    reeval_parser.add_argument("--new-run-id", default=None)
+    _add_common_output(reeval_parser)
+    reeval_parser.set_defaults(handler=_cmd_re_eval)
+
+    compare_parser = subparsers.add_parser("compare")
+    compare_parser.add_argument("run_ids", nargs="+")
+    compare_parser.add_argument("--strict-lock", action="store_true")
+    _add_common_output(compare_parser)
+    compare_parser.set_defaults(handler=_cmd_compare)
+
+    verify_parser = subparsers.add_parser("verify")
+    verify_parser.add_argument("run_id")
+    verify_parser.add_argument("--script", default=None)
+    _add_common_output(verify_parser)
+    verify_parser.set_defaults(handler=_cmd_verify)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else (0 if code is None else 1)
+    try:
+        return int(args.handler(args))
+    except CliError as exc:
+        _emit_error(str(exc), error_type="CliError")
+        return 1
+    except EvalKitError as exc:
+        _emit_error(str(exc), error_type=type(exc).__name__)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - CLI fail-closed on orchestration errors
+        _emit_error(str(exc), error_type=type(exc).__name__)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

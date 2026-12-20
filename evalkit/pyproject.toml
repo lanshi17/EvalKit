@@ -22,16 +22,20 @@ runtime_slurm = []
 rag_qa = "evalkit.plugins.rag_qa:register_components"
 ie = "evalkit.plugins.ie:register_components"
 
+[project.scripts]
+evalkit = "evalkit.cli.main:main"
+
 [tool.setuptools]
 packages = [
   "evalkit",
   "evalkit.core",
+  "evalkit.cli",
   "evalkit.plugins",
   "evalkit.plugins.rag_qa",
   "evalkit.plugins.ie",
   "evalkit.runtime_slurm",
 ]
-package-dir = { evalkit = ".", "evalkit.core" = "core", "evalkit.plugins" = "plugins", "evalkit.plugins.rag_qa" = "plugins/rag_qa", "evalkit.plugins.ie" = "plugins/ie", "evalkit.runtime_slurm" = "runtime_slurm" }
+package-dir = { evalkit = ".", "evalkit.core" = "core", "evalkit.cli" = "cli", "evalkit.plugins" = "plugins", "evalkit.plugins.rag_qa" = "plugins/rag_qa", "evalkit.plugins.ie" = "plugins/ie", "evalkit.runtime_slurm" = "runtime_slurm" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
