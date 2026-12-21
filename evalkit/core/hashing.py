@@ -96,7 +96,14 @@ def sha256_file(path: str | Path, *, chunk_size: int = DEFAULT_CHUNK_SIZE) -> st
     return f"{DIGEST_PREFIX}{hasher.hexdigest()}"
 
 
-def sha256_callable(func: Callable[..., Any]) -> str:
+def sha256_callable(func: Callable[..., Any], *, config: Any = None) -> str:
+    """Digest a callable's normalized source, optionally bound to its config.
+
+    With ``config=None`` the digest covers only the callable source (V1.0
+    behavior). Supplying a canonically serializable ``config`` binds closure
+    configuration into the digest so two decorated components with identical
+    source and different options can never share an ArtifactRef digest.
+    """
     if not callable(func):
         raise SchemaError("sha256_callable expects a callable")
     target = inspect.unwrap(func)
@@ -105,7 +112,10 @@ def sha256_callable(func: Callable[..., Any]) -> str:
     except (OSError, TypeError) as exc:
         raise SchemaError(f"Cannot hash callable source for {target!r}: {exc}") from exc
     normalized = textwrap.dedent(source).encode("utf-8")
-    return _digest_hex(normalized)
+    source_digest = _digest_hex(normalized)
+    if config is None:
+        return source_digest
+    return sha256_obj({"source": source_digest, "config": config})
 
 
 def _require_valid_digest(digest: Any, label: str) -> str:

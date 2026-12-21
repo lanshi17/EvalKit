@@ -125,7 +125,8 @@ class ComponentRegistry:
             if record is None or (kind is not None and record.kind != kind):
                 raise ArtifactNotFoundError(f"Artifact not found: {lookup_id}@{lookup_version}")
 
-        actual_digest = sha256_callable(record.target)
+        config = record.metadata.get("config") if isinstance(record.metadata, Mapping) else None
+        actual_digest = sha256_callable(record.target, config=config)
         if not hmac.compare_digest(actual_digest, record.ref.digest):
             raise DigestMismatchError(
                 f"Stored digest for {record.ref.artifact_id}@{record.ref.version} does not "

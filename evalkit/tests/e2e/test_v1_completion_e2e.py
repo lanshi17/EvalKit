@@ -74,6 +74,8 @@ def bench_eval(record):
 
 
 class Target:
+    __evalkit_fingerprint__ = "test-cli-bench-target-v1"
+
     def answer(self, sample):
         return "a"
 

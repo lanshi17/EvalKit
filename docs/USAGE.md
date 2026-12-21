@@ -42,7 +42,8 @@ Dataset ─▶ Sample ─▶ Test ─▶ ExecutionRecord ─▶ EvaluationRecord
                             .evalkit/runs/<run_id>/  MetricResult
 ```
 
-- **Dataset**：返回样本列表（dict 或 `Sample`），每个样本至少包含 `sample_id` 与 `input`，可含 `reference`、`metadata`。
+- **Dataset**：返回样本列表（dict 或 `Sample`），每个样本至少包含 `sample_id` 与 `input`，可含 `reference`、`metadata`；`metadata` 会持久化到 `EvaluationRecord` 并可供 evaluator 读取。
+- **Target 指纹**：`RunManifest.target_fingerprint` 优先使用 target 的 `__evalkit_fingerprint__`（或 `fingerprint` 属性）或显式 `target_fingerprint`；不可确定性指纹化对象（例如依赖 `repr` 内存地址）会抛 `SchemaError`。
 - **Test**：执行推理/抽取，返回 prediction dict；不可预期的单样本异常或超时会被降级为 `failed`/`timeout` 记录，不中断整批任务。
 - **Evaluator / Metric**：接收持久化的 `EvaluationRecord` 并产出每样本 `MetricResult`；对脏样本默认返回 `skipped`、`score=None`。
 - **Ledger**：把 Manifest、执行记录、评估记录、指标结果与 trace 写入本地目录，支持幂等续跑、免推理重评分、比较和完整性校验。
@@ -119,18 +120,19 @@ target = MyRagTarget()
 要点：
 
 - CLI 在加载脚本前设置环境变量 `EVALKIT_CLI_MODE`，脚本可据此构造对应模式的输入或输出。
+- CLI 会自动把 `--script` 所在目录加入 `sys.path`，脚本可直接导入同级模块；`--config`（JSON 文件或字符串）通过脚本全局 `CONFIG`、环境变量 `EVALKIT_CLI_CONFIG`（canonical JSON）以及 `build_target(config)` 参数传入。
 - 模式会用于选择插件 evaluator：`retrieval_only` 选择 `rag_qa_retrieval_eval`，`generation_only` 选择 `rag_qa_generation_eval`，`e2e` 选择 `rag_qa_e2e_eval`。
 - `--seeds` 支持空格或逗号分隔，也支持 `--seed` 单值；多 seed 会生成多个 run id，例如 `rag-e2e-seed-42`、`rag-e2e-seed-2026`。
 - `--concurrency` 控制本地 runner 并发度；`--runtime mp` 可切换 `MultiprocessingRunner`（需可序列化的组件/目标）。
 - `--strict-lock` 会拒绝隐式 `latest` 解析，并强制校验组件 digest。
-- CLI 成功时向 stdout 输出 JSON（含 `run_id`、`run_ids`、`manifest`、`manifest_path`、`summary`、`metric_results`、`report`、`reports`、`report_path`）；错误向 stderr 输出 JSON 并返回非零退出码。
+- CLI 成功时向 stdout 输出 JSON（含 `run_id`、`run_ids`、`manifest`、`manifest_path`、`summary`、`metric_summary`、`metric_error_count`、`metric_results`、`report`、`reports`、`report_path`）；`--summary-only` 会省略逐样本 `metric_results`，只保留按 metric 的 `metric_summary`（含 `status`/`ok_count`/`skipped_count`/`error_count`/`value`/`aggregation`/`direction`）与落盘 `report_path`。错误向 stderr 输出 JSON 并返回非零退出码；存在 `error` metric 时 `run`/`re-eval` 默认返回非零并以 `status="error"` 输出，需显式 `--allow-metric-errors` 放行。
 
 ### 2.1 CLI 脚本契约
 
 `--script` 加载的脚本应满足：
 
 1. 至少定义一个带 `@dataset` 装饰的 dataset 组件（脚本命名空间中的装饰函数会被 CLI 注册）。
-2. 定义一个模块级 `target`（或环境变量无关的 `TARGET` / `build_target()`）供插件 test 调用。
+2. 定义一个模块级 `target`（或环境变量无关的 `TARGET` / `build_target(config)`；`--config` 解析结果会作为参数传入，未传时为 `None`）供插件 test 调用；target 应提供 `__evalkit_fingerprint__` 等稳定指纹。
 3. 需要自定义 test/evaluator/metric 时，使用 `evalkit.core` 的装饰器（或插件工厂函数）；可通过 `--dataset`、`--dataset-version`、`--test`、`--test-version`、`--evaluator`、`--evaluator-version` 显式指定组件 id 与版本。
 
 如果不传 `--plugin`，CLI 会优先使用脚本内注册的 test/evaluator；如果注册了多个同类组件，需要使用显式 id 消除歧义。
@@ -325,10 +327,12 @@ print(result.report.model_dump(mode="json"))
 
 不传自定义 aggregator 时，按 `MetricSpec.aggregation`（`mean`、`weighted_mean`、`micro_f1`、`macro_f1`）以及 `missing_policy`（`skip`、`zero`、`nan`、`error`）聚合：
 
-- `weighted_mean` 读取每个 `MetricResult.details["weight"]`，缺失时回退 mean；
-- `micro_f1` 汇总 `details` 的 `tp`/`fp`/`fn` 计算 `2tp/(2tp+fp+fn)`（缺失时回退 mean）；
+- `weighted_mean` 读取每个 `MetricResult.details["weight"]`，缺失/负值或总权重为 0 时 fail-closed 为聚合 `error`（不再回退 mean）；
+- `micro_f1` 汇总 `details` 的 `tp`/`fp`/`fn` 计算 `2tp/(2tp+fp+fn)`，缺字段或负值 fail-closed 为聚合 `error`；
 - `macro_f1` 使用有效样本分数均值；`skip` 忽略 skipped/error，`zero` 记 0 分，`nan`/`error` 在存在缺失时分别产出 `skipped`/`error` 的 `MetricReport`；
 - `Report` 进入 `integrity.json` 校验，可用 `ledger.load_report(run_id, strict_lock=True)` 读取。
+- `compare` / `summary()` 使用同一 `MetricSpec.aggregation`/`missing_policy` 与自定义 aggregator 语义，输出每指标 `aggregation`/`direction`；`strict_lock` 下 metric spec 无法解析会 fail-closed。
+- 装饰器（`@dataset`/`@test`/`@evaluator`/`@metric`/`@aggregator`）支持 `config=`，`@aggregator` 的 options 也作为 config，均参与 `ArtifactRef.digest`；registry/verify 按 metadata config 重算摘要。
 
 ### 4.2 多 seed、统计区间、重评分与对比
 
@@ -383,7 +387,7 @@ print(
 - 写入新的 run 目录、新的 `RunManifest` 与新的 `Report`（复用 execution 的 `usage`/`latency_ms`）；
 - 不修改源 `run_id` 下任何文件，适合快速迭代 Metric、Evaluator 或 Judge Prompt。
 
-统计区间在 `mean`/`std` 基础上附加 `ci95_low`/`ci95_high`：多 run 对 seed 均值使用 t 分布 95% 区间，单 run 对样本分数计算；样本数不足 2 时为 `null`。
+统计区间在 `mean`/`std` 基础上附加 `ci95_low`/`ci95_high`：多 run 对 seed 均值使用 t 分布 95% 区间，单 run 对样本分数计算；样本数不足 2 时为 `null`。`compare` 支持 `registry=`、`aggregator=`/`aggregators=` 参数，CLI `compare` 支持 `--script`/`--config`/`--aggregator`/`--aggregator-version`。
 
 ### 4.3 校验完整性
 
@@ -392,10 +396,11 @@ manifest, executions, evaluations, metric_results = ledger.verify_run(
     result.run_id,
     strict_lock=True,
     registry=registry,
+    # 离线核验可显式 allow_unresolved=True；存在 metric error 可显式 allow_metric_errors=True
 )
 ```
 
-校验包括：`integrity.json` 文件摘要（含 `report.json`）、记录间 `ArtifactRef` 跨引用一致性，以及 registry 中已知组件 callable 的 digest 重算。任何篡改都会抛出 `DigestMismatchError` / `SchemaError`，Python API 调用方应将其视为失败。CLI 的 `verify` 会把异常转换为 JSON 错误与非零退出码，并输出 `report_path` 与已校验的 `report`。
+校验包括：`integrity.json` 文件摘要（含 `report.json`）、记录间 `ArtifactRef` 跨引用一致性、`RunManifest.dataset_content_digest` 与 `ExecutionRecord.sample_fingerprint` 重算、manifest 内全部 dataset/test/evaluator/metric（及 report aggregator）在 registry 中解析并重算 digest。`strict_lock` 下任何引用无法解析都失败，除非显式 `allow_unresolved=True`（CLI `--allow-unresolved`）；存在 error metric 默认拒绝，除非 `allow_metric_errors=True`（CLI `--allow-metric-errors`）。任何篡改都会抛出 `DigestMismatchError` / `SchemaError` / `ArtifactNotFoundError`，Python API 调用方应将其视为失败。CLI 的 `verify` 会把异常转换为 JSON 错误与非零退出码，并输出 `report_path` 与已校验的 `report`。
 
 ## 5. RAG QA 插件详解
 
@@ -537,8 +542,8 @@ mp = MultiprocessingRunner(concurrency=2, timeout_s=30.0)
 ```
 
 - 单样本异常 → `ExecutionRecord(status="failed", error={...})`；超时 → `status="timeout"`；批次继续。
-- `LocalRunner` 使用 daemon 线程，超时后立即返回但不会强杀仍在运行的线程；`MultiprocessingRunner` 超时后会 terminate/kill 子进程。
-- 幂等键为 `(run_id, sample_id, test_ref.digest)`：重跑时 ledger 中 `status == "ok"` 的样本自动跳过，`failed`/`timeout` 样本重试。
+- `LocalRunner` 使用 daemon 线程，超时只把记录标记为 `timeout` 并返回，**不保证取消**仍在运行的线程及其副作用；需要硬超时/取消隔离时请使用 `MultiprocessingRunner`（超时会 terminate/kill 子进程）。
+- 幂等复用键为 `(run_id, sample_id, test_ref.digest, sample_fingerprint)`：除 test digest 外还要求 `input`+`reference` 规范指纹一致；`status == "ok"` 且指纹匹配的样本自动跳过，`failed`/`timeout` 或输入/参考变化会重新执行。同一 `run_id` 下数据集内容变化会因 `dataset_content_digest` 改变触发 manifest 身份冲突。
 - `Test` 返回的 prediction 若包含 `"trace"`，会从 prediction 弹出并外置写入 JSONL，`ExecutionRecord.trace_ref` 指向该文件；若包含 `"usage"`，会校验后写入 `ExecutionRecord.usage`。
 
 ### 7.2 账本目录
@@ -557,7 +562,7 @@ mp = MultiprocessingRunner(concurrency=2, timeout_s=30.0)
 └── slurm/               # SlurmRunner 的工作脚本、配置摘要、计划与结果
 ```
 
-`manifest.json` 冻结 `RunManifest`；`strict_lock=True` 时所有 `ArtifactRef` 会重新校验 digest，并检查落盘文件完整性。`integrity.json` 防止手工修改 JSON/JSONL/`report.json` 后静默通过 verify。`compare` 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`。
+`manifest.json` 冻结 `RunManifest`（含 `dataset_content_digest`）；`strict_lock=True` 时所有 `ArtifactRef` 会重新校验 digest、要求可解析引用，并检查落盘文件完整性、样本指纹与数据集内容摘要。`integrity.json` 防止手工修改 JSON/JSONL/`report.json` 后静默通过 verify。`compare` 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation`、`direction`。
 
 ### 7.3 Slurm 扩展
 
@@ -657,10 +662,10 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件；多个�
 
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
-| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report |
-| `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--output-dir` | 零推理重评分并写入新 run/Report |
-| `evalkit compare` | `run_ids...`, `--strict-lock`, `--output-dir` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count` |
-| `evalkit verify` | `run_id`, `--script`, `--output-dir` | 严格校验 Manifest/ArtifactRef/文件完整性，篡改返回非零 |
+| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；metric error 默认非零退出 |
+| `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--summary-only`, `--allow-metric-errors`, `--output-dir` | 零推理重评分并写入新 run/Report |
+| `evalkit compare` | `run_ids...`, `--strict-lock`, `--script`, `--config`, `--aggregator`/`--aggregator-version`, `--output-dir` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation` |
+| `evalkit verify` | `run_id`, `--script`, `--config`, `--allow-unresolved`, `--allow-metric-errors`, `--output-dir` | 严格校验 Manifest/ArtifactRef/样本指纹/组件解析/文件完整性，失败或篡改返回非零 |
 
 `--output-dir` 默认 `.evalkit/runs`。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
 
@@ -673,11 +678,16 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件；多个�
 | 声明式 Benchmark 报 `DigestMismatchError` | YAML/JSON 中 `ArtifactRef.digest` 与 registry/组件源码不一致；重新从 `__evalkit_ref__` 生成锁定引用 |
 | `latency_ms`/`token_usage` 为 `skipped` | 没有执行延迟或目标未返回保留键 `usage`；让 target/test 输出 `usage`，或检查 `EvaluationRecord` 字段 |
 | `Report` 聚合为 `error`/`skipped` | 检查 `MetricSpec.missing_policy`（`nan`/`error` 在存在缺失时产出对应状态）与自定义 aggregator 返回值是否为有限数值 |
+| `Report` 聚合为 `error` 且提示缺少 `weight` 或 `tp`/`fp`/`fn` | `weighted_mean` 需要 `details.weight`，`micro_f1` 需要 `details.tp/fp/fn`；缺失时 fail-closed 不再回退 mean |
+| `Metric score ... outside MetricSpec.value_range` | evaluator 返回的 score 超出 `@metric(value_range=...)` 或非有限；按错误定位的 sample/metric 修正分数或声明范围 |
+| `Run ... contains ... error metric(s)` | 默认阻断 CLI/verify；修复指标错误，或显式 `--allow-metric-errors` 放行（Python `allow_metric_errors=True`） |
+| `Locked ... cannot be resolved from the registry` | `verify --strict-lock` 需要所有 manifest 引用可解析；补 `--script`/插件加载定义，或显式 `--allow-unresolved` 离线核验 |
+| `Target of type ... cannot be fingerprinted` | 为目标实现 `__evalkit_fingerprint__`/`fingerprint` 协议，或显式传入 `target_fingerprint` |
 | `Ambiguous evaluator/test component` | 同一 registry 中有多个同类组件；使用 `--evaluator` / `--evaluator-version` 或 `--test` 显式选择 |
 | `Cannot hash callable source` | `@dataset` / `@test` 等组件必须定义在真实 `.py` 文件中（`inspect.getsource` 无法从 REPL 或交互式 lambda 提取源码） |
 | `VersionLockError` | `strict_lock=True` 禁止隐式 `latest`；提供精确 SemVer 或使用带精确 `__evalkit_ref__` 的组件 |
 | `DigestMismatchError` | 组件源码、Manifest 或落盘文件被修改；不要手工编辑 `executions.jsonl`/`manifest.json`，必要时重新运行 |
-| `verify` 非零退出 | 常见于篡改 `manifest.json`/digest 或缺失文件；按错误 JSON 的 `type/message` 定位，fail-closed 不会静默回退 |
+| `verify` 非零退出 | 常见于篡改 `manifest.json`/digest、缺失文件、未解析组件或 error metric；按错误 JSON 的 `type/message` 定位，fail-closed 不会静默回退 |
 | IE alias 校验失败 | 传入的映射与 `alias_ref.digest` 不一致；显式传入同一映射或使用 `EntityAliasMap.from_aliases` 重新生成 |
 | `fork()` DeprecationWarning | Python 3.14 下 PR-2 多进程测试的已知非阻断警告；不影响测试结果 |
 | `--dry-run` 报错 | 必须同时传 `--slurm`；dry-run 只生成脚本/配置摘要/Manifest，不提交作业 |
@@ -691,6 +701,6 @@ python3 "$BTAE_SKILL/scripts/check-docs-links.py" --root . --check-ids AGENTS.md
 ```
 
 - 任务记录在 [docs/tasks/](tasks/)，验证证据在 [docs/evidence/](evidence/)。
-- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md) 与 [ADR-002](adr/ADR-002-v1-completion-contracts.md)。
+- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md) 与 [ADR-003](adr/ADR-003-fail-closed-hardening.md)。
 - `evalkit/core/` 的纯净边界由 AST 契约门禁持续检查（禁止领域插件、Slurm 命令等业务依赖）。
 - 修改 core 契约、Manifest/Output schema 或插件输出契约前，请先阅读 [AGENTS.md](../AGENTS.md) 的锁定规则与 [SPEC.md](../SPEC.md)。

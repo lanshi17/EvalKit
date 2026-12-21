@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import runpy
@@ -99,6 +100,7 @@ def _parse_json_object(raw: str | None, label: str) -> dict[str, Any] | None:
 def _build_registry(
     *,
     script: str | None,
+    config: Mapping[str, Any] | None = None,
 ) -> tuple[ComponentRegistry, dict[str, Any], set[tuple[str, str, str]]]:
     registry = ComponentRegistry()
     registry.discover_entry_points()
@@ -109,7 +111,14 @@ def _build_registry(
     path = Path(script)
     if not path.is_file():
         raise CliError(f"Script not found: {path}")
-    namespace = runpy.run_path(str(path), run_name="__evalkit_cli_script__")
+    script_dir = str(path.resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    namespace = runpy.run_path(
+        str(path),
+        run_name="__evalkit_cli_script__",
+        init_globals={"CONFIG": config},
+    )
     for value in namespace.values():
         ref = getattr(value, "__evalkit_ref__", None)
         kind = getattr(value, "__evalkit_kind__", None)
@@ -260,15 +269,81 @@ def _select_record(
     )
 
 
-def _target_from_namespace(namespace: Mapping[str, Any]) -> Any:
+def _target_from_namespace(
+    namespace: Mapping[str, Any],
+    config: Mapping[str, Any] | None = None,
+) -> Any:
     if "target" in namespace:
         return namespace["target"]
     if "TARGET" in namespace:
         return namespace["TARGET"]
     builder = namespace.get("build_target") or namespace.get("make_target")
     if callable(builder):
+        try:
+            parameters = list(inspect.signature(builder).parameters.values())
+        except (TypeError, ValueError):
+            return builder()
+        accepts_positional = any(
+            parameter.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+            for parameter in parameters
+        )
+        if accepts_positional:
+            return builder(config)
+        accepts_config_kw = any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            or (
+                parameter.kind == inspect.Parameter.KEYWORD_ONLY
+                and parameter.name == "config"
+            )
+            for parameter in parameters
+        )
+        if accepts_config_kw:
+            return builder(config=config)
         return builder()
     return None
+
+
+def _metric_error_count(
+    metric_results: Sequence[Any],
+    report: Any = None,
+) -> int:
+    count = sum(1 for item in metric_results if getattr(item, "status", None) == "error")
+    if report is not None:
+        count += sum(
+            1 for item in report.metrics if getattr(item, "status", None) == "error"
+        )
+    return count
+
+
+def _metric_summary(report: Any) -> dict[str, Any]:
+    if report is None:
+        return {}
+    ids = [item.metric_ref.artifact_id for item in report.metrics]
+    summary: dict[str, Any] = {}
+    for item in report.metrics:
+        metric_id = item.metric_ref.artifact_id
+        key = (
+            metric_id
+            if ids.count(metric_id) == 1
+            else f"{metric_id}@{item.metric_ref.version}"
+        )
+        summary[key] = {
+            "version": item.metric_ref.version,
+            "status": item.status,
+            "value": item.value,
+            "direction": item.direction,
+            "aggregation": item.aggregation,
+            "sample_count": item.sample_count,
+            "ok_count": item.ok_count,
+            "skipped_count": item.skipped_count,
+            "error_count": item.error_count,
+            "details": item.details,
+        }
+    return summary
 
 
 def _select_aggregator(
@@ -357,15 +432,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
     ledger = ExperimentLedger(output_dir)
     domain_mode = _domain_mode(args.mode)
     previous_mode = os.environ.get("EVALKIT_CLI_MODE")
+    config = _parse_json_object(getattr(args, "config", None), "config")
+    previous_config = os.environ.get("EVALKIT_CLI_CONFIG")
     if domain_mode is not None:
         os.environ["EVALKIT_CLI_MODE"] = domain_mode
+    if config is not None:
+        os.environ["EVALKIT_CLI_CONFIG"] = json.dumps(
+            config,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
     try:
         registry, namespace, script_components = _build_registry(
             script=args.script,
+            config=config,
         )
         runner, slurm_info = _build_runner(args)
         judge_config = _parse_json_object(args.judge_config, "judge-config")
-        target = _target_from_namespace(namespace)
+        target = _target_from_namespace(namespace, config)
         aggregator_record = _select_aggregator(args, registry)
         aggregator_value = (
             aggregator_record.ref if aggregator_record is not None else None
@@ -436,8 +521,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 os.environ.pop("EVALKIT_CLI_MODE", None)
             else:
                 os.environ["EVALKIT_CLI_MODE"] = previous_mode
+        if config is not None:
+            if previous_config is None:
+                os.environ.pop("EVALKIT_CLI_CONFIG", None)
+            else:
+                os.environ["EVALKIT_CLI_CONFIG"] = previous_config
+    summary_only = bool(getattr(args, "summary_only", False))
+    allow_metric_errors = bool(getattr(args, "allow_metric_errors", False))
+    runs = result.runs or (result,)
+    metric_error_count = sum(
+        _metric_error_count(item.metric_results, item.report)
+        for item in runs
+    )
     payload: dict[str, Any] = {
-        "status": "ok",
+        "status": "error" if metric_error_count and not allow_metric_errors else "ok",
         "command": "run",
         "run_id": result.run_id,
         "run_ids": list(result.run_ids),
@@ -446,9 +543,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             ledger.run_dir(result.run_id) / "manifest.json"
         ),
         "summary": result.summary(),
-        "metric_results": [
-            item.model_dump(mode="json") for item in result.metric_results
-        ],
+        "metric_summary": _metric_summary(result.report),
+        "metric_error_count": metric_error_count,
         "report": (
             result.report.model_dump(mode="json")
             if result.report is not None
@@ -461,6 +557,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ],
         "report_path": str(ledger.report_path(result.run_id)),
     }
+    if not summary_only:
+        payload["metric_results"] = [
+            item.model_dump(mode="json") for item in result.metric_results
+        ]
     if slurm_info is not None:
         script_path = getattr(runner, "last_script_path", None)
         slurm_payload = {
@@ -474,6 +574,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         }
         payload["slurm"] = slurm_payload
     _emit(payload)
+    if metric_error_count and not allow_metric_errors:
+        _emit_error(
+            f"Run {result.run_id!r} contains {metric_error_count} metric error(s); "
+            "pass --allow-metric-errors to accept incomplete results",
+            error_type="MetricErrors",
+        )
+        return 1
     return 0
 
 
@@ -618,8 +725,10 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
                 os.environ.pop("EVALKIT_CLI_MODE", None)
             else:
                 os.environ["EVALKIT_CLI_MODE"] = previous_mode
+    metric_error_count = _metric_error_count(result.metric_results, result.report)
+    allow_metric_errors = bool(getattr(args, "allow_metric_errors", False))
     payload = {
-        "status": "ok",
+        "status": "error" if metric_error_count and not allow_metric_errors else "ok",
         "command": "re-eval",
         "run_id": result.run_id,
         "reeval_of": result.reeval_of,
@@ -628,9 +737,8 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
             ledger.run_dir(result.run_id) / "manifest.json"
         ),
         "summary": result.summary(),
-        "metric_results": [
-            item.model_dump(mode="json") for item in result.metric_results
-        ],
+        "metric_summary": _metric_summary(result.report),
+        "metric_error_count": metric_error_count,
         "report": (
             result.report.model_dump(mode="json")
             if result.report is not None
@@ -638,16 +746,36 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
         ),
         "report_path": str(ledger.report_path(result.run_id)),
     }
+    if not bool(getattr(args, "summary_only", False)):
+        payload["metric_results"] = [
+            item.model_dump(mode="json") for item in result.metric_results
+        ]
     _emit(payload)
+    if metric_error_count and not allow_metric_errors:
+        _emit_error(
+            f"Run {result.run_id!r} contains {metric_error_count} metric error(s); "
+            "pass --allow-metric-errors to accept incomplete results",
+            error_type="MetricErrors",
+        )
+        return 1
     return 0
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
     output_dir = Path(args.output_dir)
     ledger = ExperimentLedger(output_dir)
+    registry, _namespace, _script_components = _build_registry(
+        script=args.script,
+        config=_parse_json_object(getattr(args, "config", None), "config"),
+    )
+    aggregator_record = _select_aggregator(args, registry)
     comparison = ledger.compare(
         list(args.run_ids),
         strict_lock=args.strict_lock,
+        registry=registry,
+        aggregator=(
+            aggregator_record.ref if aggregator_record is not None else None
+        ),
     )
     payload = {
         "status": "ok",
@@ -663,11 +791,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     ledger = ExperimentLedger(output_dir)
     registry, _namespace, _script_components = _build_registry(
         script=args.script,
+        config=_parse_json_object(getattr(args, "config", None), "config"),
     )
     manifest, executions, evaluations, metric_results = ledger.verify_run(
         args.run_id,
         strict_lock=True,
         registry=registry,
+        allow_unresolved=bool(getattr(args, "allow_unresolved", False)),
+        allow_metric_errors=bool(getattr(args, "allow_metric_errors", False)),
     )
     report_path = ledger.report_path(args.run_id)
     report = (
@@ -751,6 +882,9 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--aggregator-version", default=None)
     run_parser.add_argument("--judge-config", default=None)
     run_parser.add_argument("--target-fingerprint", default=None)
+    run_parser.add_argument("--config", default=None)
+    run_parser.add_argument("--summary-only", action="store_true")
+    run_parser.add_argument("--allow-metric-errors", action="store_true")
     _add_common_output(run_parser)
     _add_slurm_options(run_parser)
     run_parser.set_defaults(handler=_cmd_run)
@@ -776,18 +910,27 @@ def _build_parser() -> argparse.ArgumentParser:
     reeval_parser.add_argument("--aggregator-version", default=None)
     reeval_parser.add_argument("--strict-lock", action="store_true")
     reeval_parser.add_argument("--new-run-id", default=None)
+    reeval_parser.add_argument("--summary-only", action="store_true")
+    reeval_parser.add_argument("--allow-metric-errors", action="store_true")
     _add_common_output(reeval_parser)
     reeval_parser.set_defaults(handler=_cmd_re_eval)
 
     compare_parser = subparsers.add_parser("compare")
     compare_parser.add_argument("run_ids", nargs="+")
     compare_parser.add_argument("--strict-lock", action="store_true")
+    compare_parser.add_argument("--script", default=None)
+    compare_parser.add_argument("--config", default=None)
+    compare_parser.add_argument("--aggregator", default=None)
+    compare_parser.add_argument("--aggregator-version", default=None)
     _add_common_output(compare_parser)
     compare_parser.set_defaults(handler=_cmd_compare)
 
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("run_id")
     verify_parser.add_argument("--script", default=None)
+    verify_parser.add_argument("--config", default=None)
+    verify_parser.add_argument("--allow-unresolved", action="store_true")
+    verify_parser.add_argument("--allow-metric-errors", action="store_true")
     _add_common_output(verify_parser)
     verify_parser.set_defaults(handler=_cmd_verify)
     return parser

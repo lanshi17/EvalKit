@@ -80,6 +80,7 @@ class ExecutionRecord(BaseModel):
     run_id: str
     sample_id: str
     test_ref: ArtifactRef
+    sample_fingerprint: str | None = None  # input + reference 规范摘要
     status: Status
     prediction: dict[str, Any] = Field(default_factory=dict)
     trace_ref: str | None = None          # 外置 JSONL/Zstd 路径，防内存爆炸
@@ -94,6 +95,7 @@ class EvaluationRecord(BaseModel):
     execution_ref: ArtifactRef
     input: dict[str, Any]
     reference: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)  # 来自 Sample.metadata
     prediction: dict[str, Any]
     status: Status
     usage: dict[str, float] = Field(default_factory=dict)  # 从 ExecutionRecord 透传
@@ -139,6 +141,7 @@ class RunManifest(BaseModel):
     seed: int
     benchmark_id: str
     dataset: ArtifactRef
+    dataset_content_digest: str | None = None  # 样本内容规范摘要
     test: ArtifactRef
     evaluators: list[ArtifactRef]
     metrics: list[ArtifactRef]
@@ -156,6 +159,12 @@ class RunManifest(BaseModel):
 - 可追溯边界：`RunManifest` 承诺审计可追溯与依赖锁定；对于闭源 API 漂移与 GPU 算子非确定性，通过多 seed 统计区间管理，不承诺比特级复现。
 - 执行元数据：Test 返回的保留键 `usage`（`dict[str, float]`）从 prediction 弹出并写入 `ExecutionRecord.usage`；Runner 记录 `latency_ms`，并在 `EvaluationRecord` 中透传，供领域指标读取。
 - 统计区间：多 seed 对比在 `mean`/`std` 之上附加 95% 置信区间 `ci95_low`/`ci95_high`；多 run 使用 seed 均值与 t 分布临界值，单 run 使用样本分数，样本数不足 2 时为 `null`。
+- 数据集内容锁定：`RunManifest.dataset_content_digest` 覆盖排序后的样本 `sample_id`/`input`/`reference`/`metadata`；`ExecutionRecord.sample_fingerprint` 覆盖 `input`+`reference`。断点复用键包含 `sample_fingerprint`；`strict_lock=True` 的 `verify` 重算二者并拒绝缺失或不匹配。同一 `run_id` 下数据集内容变化会因 manifest identity 冲突 fail-closed。
+- 严格解析：`verify` 的 `strict_lock=True` 要求 manifest 中每个 dataset/test/evaluator/metric（以及 report 引用的 aggregator）都能在 registry 中解析并重算 digest；未解析默认失败，离线核验需显式 `allow_unresolved=True` 或 CLI `--allow-unresolved`。
+- 指标值约束：`MetricResult` 解析阶段按 `MetricSpec.value_range` 与非有限值约束校验，失败产生含 sample 与 metric 定位的 `SchemaError`，并作为样本级 metric error 隔离。
+- 指标错误门禁：`error` 状态 `MetricResult` 或 `error` 状态 `MetricReport` 默认使 CLI `run`/`re-eval` 返回非零退出码、`verify` 拒绝；显式 `--allow-metric-errors` / `allow_metric_errors=True` 放行。
+- 组件配置摘要：`sha256_callable(func, config=...)` 将规范 JSON 配置并入组件 digest；装饰器支持 `config=`（`@aggregator` 的 options 视为 config），注册/解析/校验都按 metadata 中的 config 重算，避免同源码不同配置共享 digest。
+- 目标指纹协议：`target` 可提供 `__evalkit_fingerprint__`（或既有 `fingerprint` 属性）或显式 `target_fingerprint`；不可确定性指纹化的对象（如依赖 `repr` 内存地址）默认抛 `SchemaError`。
 
 ## 4. 交互接口：装饰器与声明式双轨制
 
@@ -232,9 +241,10 @@ judge_config:
 
 - `@aggregator` 组件保持直接可调用；在 `eval_run`/`re_eval` 中通过 `aggregator=...` 或按 metric 映射的 `aggregators={metric_id: ...}` 传入。
 - aggregator 接收通过 `missing_policy` 归一化后的有效 `score` 浮点列表，返回标量或 `{"score": ..., "details": ...}`。
-- 未指定自定义 aggregator 时，按 `MetricSpec.aggregation` 聚合：`mean` 为算术均值；`weighted_mean` 消费每个 `MetricResult.details["weight"]`（缺省回退 mean）；`micro_f1` 汇总 `details` 的 `tp`/`fp`/`fn` 后计算 `2tp/(2tp+fp+fn)`；`macro_f1` 为有效样本分数均值。
+- 未指定自定义 aggregator 时，按 `MetricSpec.aggregation` 聚合：`mean` 为算术均值；`weighted_mean` 消费每个 `MetricResult.details["weight"]`（缺失/负值 fail-closed 为聚合 `error`，不静默回退 mean）；`micro_f1` 汇总 `details` 的 `tp`/`fp`/`fn` 后计算 `2tp/(2tp+fp+fn)`（缺字段 fail-closed 为聚合 `error`）；`macro_f1` 为有效样本分数均值。
 - `missing_policy`：`skip` 忽略 skipped/error；`zero` 将非 ok 结果按 0 分计入；`nan` 在存在缺失时输出 `value=null`/`status="skipped"`（canonical JSON 禁止 NaN 落盘）；`error` 输出 `value=null`/`status="error"`。
 - `Report` 以 `report.json` 持久化并进入 ledger integrity；`re_eval` 重新生成新 run 的 Report，不修改源 run。
+- `compare` / `EvalRunResult.summary()` 与 Report 共用同一 `MetricSpec.aggregation`、`missing_policy` 与自定义 aggregator 语义，并在每指标输出 `aggregation`/`direction` 与 per-run `status`/`aggregator_ref`；`strict_lock` 下 metric spec 解析失败不再静默回退默认 `mean`。
 
 ## 5. V1 领域插件与关键通用能力
 
@@ -251,10 +261,12 @@ judge_config:
 
 ### 5.2 通用 Runtime 与账本能力
 
-- 幂等断点续跑：以 `(run_id, sample_id, test_digest)` 为幂等键，任务中断后重跑自动跳过已完成样本。
+- 幂等断点续跑：以 `(run_id, sample_id, test_digest, sample_fingerprint)` 为幂等复用键，任务中断后重跑自动跳过已完成样本；输入/参考变化不会静默复用旧 `ExecutionRecord`。
 - 免推理重评分（`re_eval`）：复用已落盘的 `ExecutionRecord` 集合，直接挂载新版本 Evaluator / Metric 生成新结果与对比报告。
 - 多 seed 统计区间：`ComparisonResult` / `MetricComparison` 在 `mean`、`std`、`ok_count`、`skipped_count` 之外提供 `ci95_low`/`ci95_high`；t 分布 1..30 自由度使用精确查表，>30 使用 Cornish-Fisher 一阶近似。
 - Slurm 集群适配（runtime_slurm）：封装 `sbatch` / `squeue` / `scancel` 与 Job Array 状态机，业务插件不直接依赖 Slurm API。
+- Runner 超时语义：`LocalRunner` 使用 daemon 线程，超时只记录 `status="timeout"`，不保证取消后台线程副作用；需要硬超时/隔离时使用 `MultiprocessingRunner`。
+- CLI 脚本体验：`--script` 所在目录自动加入 `sys.path`；`--config`（JSON 文件或字符串）注入脚本 global `CONFIG`、环境变量 `EVALKIT_CLI_CONFIG`（canonical JSON）以及 `build_target(config)` 参数；`--summary-only` 省略逐样本 `metric_results`，保留 `metric_summary` 与 `report_path`。
 
 ## 6. Coding Agent 分阶段开发顺序与验收门禁
 
@@ -282,6 +294,13 @@ judge_config:
 - `MetricResult` → `@aggregator` → `Report` 聚合与 `report.json` 持久化。
 - 多 seed 95% 统计区间。
 - RAG `latency_ms` / `token_usage` 指标与 `usage` 透传。
+
+### V1.1 Fail-Closed 加固（TASK-009）
+
+- 数据集内容摘要 + 样本指纹锁定续跑与 verify；`EvaluationRecord.metadata` 持久化并可供 evaluator 读取。
+- strict verify 要求全部 manifest 引用可解析（显式 `--allow-unresolved` 可离线核验）；metric error 默认阻断 CLI 退出与 verify。
+- 组件 digest 纳入显式 `config`/aggregator options；`compare` 与 Report 共用 `MetricSpec` 聚合/缺失策略语义。
+- `MetricSpec.value_range` 解析期校验；CLI 脚本目录导入与 `--config`/`--summary-only`；目标指纹标准协议与 fail-closed 回退。
 
 ## 7. 长期演进路线
 

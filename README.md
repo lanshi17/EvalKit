@@ -52,7 +52,7 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/evalkit verify <RUN_ID>
 ```
 
-All commands write runs under `.evalkit/runs` by default (`--output-dir` to override) and emit machine-readable JSON.
+All commands write runs under `.evalkit/runs` by default (`--output-dir` to override) and emit machine-readable JSON. Use `--summary-only` for compact run payloads; `run`/`re-eval` fail closed on metric errors unless `--allow-metric-errors` is passed, and `verify` requires all manifest references to resolve unless `--allow-unresolved` is passed.
 
 ## Learn More
 
@@ -61,9 +61,10 @@ All commands write runs under `.evalkit/runs` by default (`--output-dir` to over
 - **[ARCH-001](docs/architecture/ARCH-001-evalkit-v1.md)** — V1.0 architecture baseline and staged delivery plan.
 - **[ADR-001](docs/adr/ADR-001-core-contracts.md)** — core contract and registry design decisions.
 - **[ADR-002](docs/adr/ADR-002-v1-completion-contracts.md)** — V1 completion design for benchmarks, reports, intervals, and execution metadata.
+- **[ADR-003](docs/adr/ADR-003-fail-closed-hardening.md)** — V1.1 fail-closed hardening for content locking, strict verification, config digests, and CLI error gates.
 - **[AGENTS.md](AGENTS.md)** — repository charter, boundaries, and verification rules.
 - **[docs/tasks/](docs/tasks/)** / **[docs/evidence/](docs/evidence/)** — task traces and local verification evidence.
 
 ## Status
 
-V1.0 baseline plus completion contracts (TASK-008): **49 tests passing** across PR-1 to PR-5 and V1 completion suites. No CI/type/lint configuration yet; checks are local-only. Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
+V1.0 baseline plus completion contracts (TASK-008) and V1.1 fail-closed hardening (TASK-009): **61 tests passing** across PR-1 to PR-5, V1 completion, and V1.1 hardening suites. No CI/type/lint configuration yet; checks are local-only. Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.

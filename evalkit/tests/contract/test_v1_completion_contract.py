@@ -250,6 +250,7 @@ def test_aggregators_missing_policies_and_report_persistence(tmp_path: Path) -> 
         "m_skip",
         version="1.0.0",
         missing_policy="skip",
+        value_range=(0.0, 10.0),
         registry=registry,
     )
     def m_skip(record):
@@ -259,6 +260,7 @@ def test_aggregators_missing_policies_and_report_persistence(tmp_path: Path) -> 
         "m_zero",
         version="1.0.0",
         missing_policy="zero",
+        value_range=(0.0, 10.0),
         registry=registry,
     )
     def m_zero(record):
@@ -286,6 +288,7 @@ def test_aggregators_missing_policies_and_report_persistence(tmp_path: Path) -> 
         "m_weighted",
         version="1.0.0",
         aggregation="weighted_mean",
+        value_range=(0.0, 10.0),
         registry=registry,
     )
     def m_weighted(record):
@@ -381,7 +384,12 @@ def test_aggregators_missing_policies_and_report_persistence(tmp_path: Path) -> 
     report_path = ledger.report_path("report-run")
     assert report_path.is_file()
     assert ledger.load_report("report-run") == result.report
-    ledger.verify_run("report-run", strict_lock=True, registry=registry)
+    ledger.verify_run(
+        "report-run",
+        strict_lock=True,
+        registry=registry,
+        allow_metric_errors=True,
+    )
 
     with pytest.raises(SchemaError):
         eval_run(

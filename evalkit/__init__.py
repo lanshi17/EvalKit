@@ -30,6 +30,7 @@ from .core import (
     aggregator,
     build_report,
     compare,
+    dataset_content_digest,
     dataset,
     eval_run,
     evaluator,
@@ -37,10 +38,11 @@ from .core import (
     metric,
     re_eval,
     run_benchmark,
+    sample_fingerprint,
     test,
 )
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 __all__ = [
     "ArtifactNotFoundError",
@@ -72,6 +74,7 @@ __all__ = [
     "aggregator",
     "build_report",
     "compare",
+    "dataset_content_digest",
     "dataset",
     "eval_run",
     "evaluator",
@@ -79,6 +82,7 @@ __all__ = [
     "metric",
     "re_eval",
     "run_benchmark",
+    "sample_fingerprint",
     "test",
     "__version__",
 ]

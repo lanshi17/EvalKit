@@ -61,6 +61,8 @@ RAG_USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
 
 class RagTarget:
+    __evalkit_fingerprint__ = "test-rag-target-v1"
+
     def __init__(self) -> None:
         self.calls = 0
 
@@ -77,6 +79,8 @@ class RagTarget:
 
 
 class IEGoodTarget:
+    __evalkit_fingerprint__ = "test-ie-good-target-v1"
+
     def run(self, request: IEInput) -> dict[str, Any]:
         return {
             "structured_data": {
@@ -102,6 +106,8 @@ class IEGoodTarget:
 
 
 class IEBadTarget:
+    __evalkit_fingerprint__ = "test-ie-bad-target-v1"
+
     def run(self, request: IEInput) -> dict[str, Any]:
         return {
             "entities": [{"text": "NYC", "type": "LOC"}],
@@ -604,6 +610,8 @@ def test_rag_and_ie_share_ledger_runner_and_compare(tmp_path: Path) -> None:
         ]
 
     class ExactIETarget:
+        __evalkit_fingerprint__ = "test-ie-exact-target-v1"
+
         def run(self, request: IEInput) -> dict[str, Any]:
             return {
                 "entities": [

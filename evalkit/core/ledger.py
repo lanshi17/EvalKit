@@ -22,10 +22,13 @@ from .contracts import (
     ArtifactRef,
     EvaluationRecord,
     ExecutionRecord,
+    MetricSpec,
     MetricResult,
     Report,
     RunManifest,
     Sample,
+    dataset_content_digest,
+    sample_fingerprint,
 )
 from .errors import (
     ArtifactNotFoundError,
@@ -36,7 +39,13 @@ from .errors import (
 )
 from .hashing import canonical_json, sha256_bytes, sha256_callable, sha256_file, sha256_obj
 from .registry import ComponentRecord, ComponentRegistry, default_registry
-from .report import build_report
+from .report import (
+    _aggregate_metric,
+    _metric_spec,
+    _normalize_aggregator_config,
+    _select_aggregator,
+    build_report,
+)
 from .runner import (
     LocalRunner,
     MultiprocessingRunner,
@@ -84,6 +93,10 @@ class _RecordView(Mapping[str, Any]):
         return self._record.reference
 
     @property
+    def metadata(self) -> dict[str, Any]:
+        return self._record.metadata
+
+    @property
     def prediction(self) -> dict[str, Any]:
         return self._record.prediction
 
@@ -109,6 +122,7 @@ class _RecordView(Mapping[str, Any]):
             "execution_ref",
             "input",
             "reference",
+            "metadata",
             "prediction",
             "status",
             "usage",
@@ -125,6 +139,7 @@ class _RecordView(Mapping[str, Any]):
                 "execution_ref",
                 "input",
                 "reference",
+                "metadata",
                 "prediction",
                 "status",
                 "usage",
@@ -133,7 +148,7 @@ class _RecordView(Mapping[str, Any]):
         )
 
     def __len__(self) -> int:
-        return 9
+        return 10
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -172,6 +187,14 @@ def _target_fingerprint(target: Any) -> str:
         ref = getattr(target, "__evalkit_ref__", None)
         if isinstance(ref, ArtifactRef):
             return ref.digest
+    explicit = getattr(target, "__evalkit_fingerprint__", None)
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.strip():
+            raise SchemaError(
+                "target.__evalkit_fingerprint__ must be a non-empty string"
+            )
+        return explicit if explicit.startswith("sha256:") else sha256_obj(explicit)
+    if callable(target):
         try:
             return sha256_callable(target)
         except EvalKitError:
@@ -181,9 +204,12 @@ def _target_fingerprint(target: Any) -> str:
         return fingerprint if fingerprint.startswith("sha256:") else sha256_obj(fingerprint)
     try:
         return sha256_obj(target)
-    except EvalKitError:
-        text = f"{type(target).__module__}.{type(target).__qualname__}:{target!r}"
-        return sha256_bytes(text.encode("utf-8"))
+    except EvalKitError as exc:
+        raise SchemaError(
+            f"Target of type {type(target).__name__} cannot be fingerprinted "
+            "deterministically; define __evalkit_fingerprint__ or pass "
+            "target_fingerprint explicitly"
+        ) from exc
 
 
 def _same_ref(left: ArtifactRef, right: ArtifactRef) -> bool:
@@ -227,6 +253,8 @@ class MetricComparison(Mapping[str, Any]):
         run_count: int,
         ci95_low: float | None = None,
         ci95_high: float | None = None,
+        aggregation: str = "mean",
+        direction: str = "maximize",
     ) -> None:
         self.metric_id = metric_id
         self.version = version
@@ -239,6 +267,8 @@ class MetricComparison(Mapping[str, Any]):
         self.run_count = run_count
         self.ci95_low = ci95_low
         self.ci95_high = ci95_high
+        self.aggregation = aggregation
+        self.direction = direction
         self._fields = (
             "metric_id",
             "version",
@@ -251,6 +281,8 @@ class MetricComparison(Mapping[str, Any]):
             "run_count",
             "ci95_low",
             "ci95_high",
+            "aggregation",
+            "direction",
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -266,6 +298,8 @@ class MetricComparison(Mapping[str, Any]):
             "run_count": self.run_count,
             "ci95_low": self.ci95_low,
             "ci95_high": self.ci95_high,
+            "aggregation": self.aggregation,
+            "direction": self.direction,
         }
 
     def __getitem__(self, key: str) -> Any:
@@ -451,10 +485,16 @@ def _mean(values: Sequence[float]) -> float:
 def _build_comparison(
     run_ids: Sequence[str],
     results_by_run: Mapping[str, Sequence[MetricResult]],
+    *,
+    registry: ComponentRegistry | None = None,
+    strict_lock: bool = False,
+    aggregator: Any = None,
+    aggregators: Any = None,
 ) -> ComparisonResult:
     grouped: dict[tuple[str, str], list[tuple[str, MetricResult]]] = {}
     versions_by_id: dict[str, set[str]] = {}
     digests_by_group: dict[tuple[str, str], str] = {}
+    refs_by_group: dict[tuple[str, str], ArtifactRef] = {}
     for run_id in run_ids:
         for result in results_by_run.get(run_id, ()):
             ref = result.metric_ref
@@ -468,11 +508,36 @@ def _build_comparison(
                     actual=ref.digest,
                 )
             digests_by_group[group_key] = ref.digest
+            refs_by_group[group_key] = ref
             grouped.setdefault(group_key, []).append((run_id, result))
             versions_by_id.setdefault(ref.artifact_id, set()).add(ref.version)
 
+    default_agg, overrides = _normalize_aggregator_config(
+        aggregator,
+        aggregators,
+        registry=registry,
+        strict_lock=strict_lock,
+    )
+    if overrides and refs_by_group:
+        known_keys: set[str] = set()
+        for ref in refs_by_group.values():
+            known_keys.add(ref.artifact_id)
+            known_keys.add(f"{ref.artifact_id}@{ref.version}")
+        unknown_override_keys = sorted(set(overrides) - known_keys)
+        if unknown_override_keys:
+            raise SchemaError(
+                f"Unknown metrics in aggregators mapping: {unknown_override_keys}"
+            )
+
     metric_comparisons: dict[str, MetricComparison] = {}
     for (metric_id, version), entries in grouped.items():
+        ref = refs_by_group[(metric_id, version)]
+        spec = _metric_spec(ref, registry=registry, strict_lock=strict_lock)
+        custom = _select_aggregator(
+            ref,
+            default=default_agg,
+            overrides=overrides,
+        )
         per_run: dict[str, dict[str, Any]] = {}
         seed_means: list[float] = []
         total_ok = 0
@@ -485,26 +550,40 @@ def _build_comparison(
                 if entry_run_id == run_id
             ]
             scores = [
-                float(result.score)
+                float(result.score)  # type: ignore[arg-type]
                 for result in run_results
-                if result.status == "ok" and result.score is not None
+                if result.status == "ok"
+                and result.score is not None
+                and math.isfinite(float(result.score))
             ]
-            skipped = sum(1 for result in run_results if result.status == "skipped")
-            errors = sum(1 for result in run_results if result.status == "error")
-            run_mean = _mean(scores) if scores else None
+            run_report = _aggregate_metric(
+                ref=ref,
+                spec=spec,
+                results=run_results,
+                custom=custom,
+            )
+            run_value = run_report.value if run_report.status == "ok" else None
             per_run[run_id] = {
-                "mean": run_mean,
+                "mean": run_value,
+                "status": run_report.status,
+                "aggregation": spec.aggregation,
                 "std": _population_std(scores),
-                "ok_count": len(scores),
-                "skipped_count": skipped,
-                "error_count": errors,
+                "ok_count": run_report.ok_count,
+                "skipped_count": run_report.skipped_count,
+                "error_count": run_report.error_count,
                 "scores": scores,
+                "details": run_report.details,
+                "aggregator_ref": (
+                    run_report.aggregator_ref.model_dump(mode="json")
+                    if run_report.aggregator_ref is not None
+                    else None
+                ),
             }
-            total_ok += len(scores)
-            total_skipped += skipped
-            total_error += errors
-            if run_mean is not None:
-                seed_means.append(run_mean)
+            total_ok += run_report.ok_count
+            total_skipped += run_report.skipped_count
+            total_error += run_report.error_count
+            if run_value is not None:
+                seed_means.append(run_value)
 
         if len(run_ids) > 1:
             mean = _mean(seed_means) if seed_means else None
@@ -537,6 +616,8 @@ def _build_comparison(
             run_count=len(run_ids),
             ci95_low=ci95_low,
             ci95_high=ci95_high,
+            aggregation=spec.aggregation,
+            direction=spec.direction,
         )
     return ComparisonResult(run_ids, metric_comparisons)
 
@@ -868,6 +949,8 @@ class ExperimentLedger:
         *,
         strict_lock: bool = False,
         registry: ComponentRegistry | None = None,
+        allow_unresolved: bool = False,
+        allow_metric_errors: bool = False,
     ) -> tuple[
         RunManifest,
         list[ExecutionRecord],
@@ -878,7 +961,15 @@ class ExperimentLedger:
         executions = self.load_executions(run_id, strict_lock=strict_lock)
         evaluations = self.load_evaluations(run_id, strict_lock=strict_lock)
         metric_results = self.load_metric_results(run_id, strict_lock=strict_lock)
+        report = (
+            self.load_report(run_id, strict_lock=strict_lock)
+            if self.report_path(run_id).is_file()
+            else None
+        )
         if strict_lock:
+            evaluation_by_sample = {
+                record.sample_id: record for record in evaluations
+            }
             for record in executions:
                 if not _same_ref(record.test_ref, manifest.test):
                     raise DigestMismatchError(
@@ -887,6 +978,33 @@ class ExperimentLedger:
                         f"got {record.test_ref.digest}",
                         expected=manifest.test.digest,
                         actual=record.test_ref.digest,
+                    )
+                evaluation = evaluation_by_sample.get(record.sample_id)
+                if evaluation is None:
+                    raise DigestMismatchError(
+                        f"ExecutionRecord for {record.sample_id!r} has no persisted "
+                        "EvaluationRecord to verify its sample_fingerprint against",
+                        expected=None,
+                        actual=record.sample_fingerprint,
+                    )
+                expected_fp = sample_fingerprint(
+                    evaluation.input,
+                    evaluation.reference,
+                )
+                if record.sample_fingerprint is None:
+                    raise DigestMismatchError(
+                        f"ExecutionRecord for {record.sample_id!r} is missing "
+                        f"sample_fingerprint; expected {expected_fp}",
+                        expected=expected_fp,
+                        actual=None,
+                    )
+                if not hmac.compare_digest(record.sample_fingerprint, expected_fp):
+                    raise DigestMismatchError(
+                        f"ExecutionRecord sample_fingerprint for {record.sample_id!r} "
+                        f"does not match persisted sample input/reference: "
+                        f"expected {expected_fp}, got {record.sample_fingerprint}",
+                        expected=expected_fp,
+                        actual=record.sample_fingerprint,
                     )
             for record in evaluations:
                 if not _same_ref(record.dataset_ref, manifest.dataset):
@@ -925,45 +1043,101 @@ class ExperimentLedger:
                             expected=None,
                             actual=metric.metric_ref.digest,
                         )
-            self._verify_registered_refs(manifest, registry)
+            if manifest.dataset_content_digest is None:
+                raise DigestMismatchError(
+                    f"Run {run_id!r} manifest is missing dataset_content_digest; "
+                    "dataset content is not locked",
+                    expected=None,
+                    actual=None,
+                )
+            actual_content_digest = dataset_content_digest(evaluations)
+            if not hmac.compare_digest(
+                actual_content_digest,
+                manifest.dataset_content_digest,
+            ):
+                raise DigestMismatchError(
+                    f"Persisted evaluation content for run {run_id!r} does not match "
+                    f"the locked dataset_content_digest: expected "
+                    f"{manifest.dataset_content_digest}, got {actual_content_digest}",
+                    expected=manifest.dataset_content_digest,
+                    actual=actual_content_digest,
+                )
+            self._verify_registered_refs(
+                manifest,
+                registry,
+                report=report,
+                allow_unresolved=allow_unresolved,
+            )
+        if not allow_metric_errors:
+            error_results = [
+                result for result in metric_results if result.status == "error"
+            ]
+            report_errors = (
+                [
+                    metric
+                    for metric in report.metrics
+                    if metric.status == "error"
+                ]
+                if report is not None
+                else []
+            )
+            if error_results or report_errors:
+                raise SchemaError(
+                    f"Run {run_id!r} contains {len(error_results)} error metric "
+                    f"result(s) and {len(report_errors)} error report metric(s); "
+                    "pass allow_metric_errors/--allow-metric-errors to verify anyway"
+                )
         return manifest, executions, evaluations, metric_results
 
     def _verify_registered_refs(
         self,
         manifest: RunManifest,
         registry: ComponentRegistry | None,
+        *,
+        report: Report | None = None,
+        allow_unresolved: bool = False,
     ) -> None:
         active_registry = registry if registry is not None else default_registry
-        components = active_registry.components()
-        checks = [
+        checks: list[tuple[str, Sequence[ArtifactRef]]] = [
             ("dataset", (manifest.dataset,)),
             ("test", (manifest.test,)),
             ("evaluator", manifest.evaluators),
             ("metric", manifest.metrics),
         ]
+        if report is not None:
+            aggregator_refs = [
+                metric.aggregator_ref
+                for metric in report.metrics
+                if metric.aggregator_ref is not None
+            ]
+            if aggregator_refs:
+                checks.append(("aggregator", aggregator_refs))
         for kind, refs in checks:
             for ref in refs:
-                for record in components:
-                    if (
-                        record.kind == kind
-                        and record.ref.artifact_id == ref.artifact_id
-                        and record.ref.version == ref.version
-                    ):
-                        actual = sha256_callable(record.target)
-                        if not hmac.compare_digest(actual, ref.digest):
-                            raise DigestMismatchError(
-                                f"Locked {kind} {ref.artifact_id}@{ref.version} digest "
-                                f"does not match the registered callable: expected {ref.digest}, "
-                                f"got {actual}",
-                                expected=ref.digest,
-                                actual=actual,
-                            )
+                try:
+                    active_registry.resolve_ref(
+                        ref,
+                        kind=kind,  # type: ignore[arg-type]
+                        strict_lock=True,
+                    )
+                except ArtifactNotFoundError as exc:
+                    if allow_unresolved:
+                        continue
+                    raise ArtifactNotFoundError(
+                        f"Locked {kind} {ref.artifact_id}@{ref.version} cannot be "
+                        "resolved from the registry; load the defining script/plugin "
+                        "or pass allow_unresolved/--allow-unresolved for offline "
+                        "verification"
+                    ) from exc
 
     def compare(
         self,
         run_ids: Sequence[str] | str,
         *,
         strict_lock: bool = False,
+        registry: ComponentRegistry | None = None,
+        aggregator: Any = None,
+        aggregators: Any = None,
     ) -> ComparisonResult:
         if isinstance(run_ids, str):
             ids = [run_ids]
@@ -978,7 +1152,14 @@ class ExperimentLedger:
                 run_id,
                 strict_lock=strict_lock,
             )
-        return _build_comparison(ids, results_by_run)
+        return _build_comparison(
+            ids,
+            results_by_run,
+            registry=registry,
+            strict_lock=strict_lock,
+            aggregator=aggregator,
+            aggregators=aggregators,
+        )
 
     def re_eval(
         self,
@@ -1084,10 +1265,27 @@ def _parse_metric_item(
     positional: ArtifactRef | None,
     metric_refs: tuple[ArtifactRef, ...],
     sample_id: str,
+    specs: Mapping[tuple[str, str, str], MetricSpec],
 ) -> MetricResult:
+    def validate_score(score: float, ref: ArtifactRef) -> None:
+        if not math.isfinite(score):
+            raise SchemaError(
+                f"Metric score for {ref.artifact_id}@{ref.version} on sample "
+                f"{sample_id!r} must be finite"
+            )
+        spec = specs.get((ref.artifact_id, ref.version, ref.digest))
+        value_range = spec.value_range if spec is not None else (0.0, 1.0)
+        low, high = value_range
+        if score < low or score > high:
+            raise SchemaError(
+                f"Metric score {score!r} for {ref.artifact_id}@{ref.version} on "
+                f"sample {sample_id!r} is outside MetricSpec.value_range "
+                f"[{low}, {high}]"
+            )
+
     if isinstance(item, MetricResult):
-        if item.score is not None and not math.isfinite(float(item.score)):
-            raise SchemaError("Metric score must be finite")
+        if item.status == "ok" and item.score is not None:
+            validate_score(float(item.score), item.metric_ref)
         return MetricResult(
             metric_ref=item.metric_ref,
             sample_id=sample_id,
@@ -1106,12 +1304,15 @@ def _parse_metric_item(
         score: float | None = None
         if score_value is not None:
             if isinstance(score_value, bool) or not isinstance(score_value, (int, float)):
-                raise SchemaError("Metric score must be numeric or None")
+                raise SchemaError(
+                    f"Metric score for {ref.artifact_id}@{ref.version} on sample "
+                    f"{sample_id!r} must be numeric or None"
+                )
             score = float(score_value)
-            if not math.isfinite(score):
-                raise SchemaError("Metric score must be finite")
         if status != "ok":
             score = None
+        elif score is not None:
+            validate_score(score, ref)
         details = item.get("details") or {}
         if not isinstance(details, Mapping):
             raise SchemaError("Metric result details must be a mapping")
@@ -1124,8 +1325,7 @@ def _parse_metric_item(
         )
     if isinstance(item, (int, float)) and not isinstance(item, bool):
         ref = _metric_ref_for_item({}, positional, metric_refs)
-        if not math.isfinite(float(item)):
-            raise SchemaError("Metric score must be finite")
+        validate_score(float(item), ref)
         return MetricResult(
             metric_ref=ref,
             sample_id=sample_id,
@@ -1139,14 +1339,21 @@ def _normalize_metric_outputs(
     raw: Any,
     metric_refs: tuple[ArtifactRef, ...],
     sample_id: str,
+    specs: Mapping[tuple[str, str, str], MetricSpec],
 ) -> list[MetricResult]:
     if isinstance(raw, MetricResult):
-        return [_parse_metric_item(raw, None, metric_refs, sample_id)]
+        return [_parse_metric_item(raw, None, metric_refs, sample_id, specs)]
     if isinstance(raw, (list, tuple)):
         items = list(raw)
         if len(items) == len(metric_refs) and metric_refs:
             return [
-                _parse_metric_item(item, metric_refs[index], metric_refs, sample_id)
+                _parse_metric_item(
+                    item,
+                    metric_refs[index],
+                    metric_refs,
+                    sample_id,
+                    specs,
+                )
                 for index, item in enumerate(items)
             ]
         results: list[MetricResult] = []
@@ -1166,7 +1373,7 @@ def _normalize_metric_outputs(
             else:
                 positional = None
             results.append(
-                _parse_metric_item(item, positional, metric_refs, sample_id)
+                _parse_metric_item(item, positional, metric_refs, sample_id, specs)
             )
         return results
     if isinstance(raw, Mapping):
@@ -1175,7 +1382,7 @@ def _normalize_metric_outputs(
             if len(metric_refs) > 1 and "metric_id" not in raw and "metric_ref" not in raw:
                 # A single metric-shaped mapping is only unambiguous for one metric.
                 pass
-            return [_parse_metric_item(raw, positional, metric_refs, sample_id)]
+            return [_parse_metric_item(raw, positional, metric_refs, sample_id, specs)]
         results = []
         for key, value in raw.items():
             matched: ArtifactRef | None = None
@@ -1186,11 +1393,11 @@ def _normalize_metric_outputs(
             if matched is None:
                 raise SchemaError(f"Unknown metric key in evaluator output: {key!r}")
             results.append(
-                _parse_metric_item(value, matched, metric_refs, sample_id)
+                _parse_metric_item(value, matched, metric_refs, sample_id, specs)
             )
         return results
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return [_parse_metric_item(raw, None, metric_refs, sample_id)]
+        return [_parse_metric_item(raw, None, metric_refs, sample_id, specs)]
     raise SchemaError(f"Unsupported evaluator output type: {type(raw).__name__}")
 
 
@@ -1199,12 +1406,24 @@ def _evaluate_records(
     executions: Sequence[ExecutionRecord],
     evaluations: Sequence[EvaluationRecord],
     evaluator_records: Sequence[ComponentRecord],
+    registry: ComponentRegistry | None = None,
+    strict_lock: bool = False,
 ) -> list[MetricResult]:
     execution_by_sample = {record.sample_id: record for record in executions}
     specs = [
         (record, _evaluator_metric_refs(record))
         for record in evaluator_records
     ]
+    spec_map: dict[tuple[str, str, str], MetricSpec] = {}
+    for _, metric_refs in specs:
+        for metric_ref in metric_refs:
+            key = (metric_ref.artifact_id, metric_ref.version, metric_ref.digest)
+            if key not in spec_map:
+                spec_map[key] = _metric_spec(
+                    metric_ref,
+                    registry=registry,
+                    strict_lock=strict_lock,
+                )
     results: list[MetricResult] = []
     for evaluation in evaluations:
         execution = execution_by_sample.get(evaluation.sample_id)
@@ -1236,6 +1455,7 @@ def _evaluate_records(
                     raw,
                     metric_refs,
                     evaluation.sample_id,
+                    spec_map,
                 )
             except Exception as exc:  # noqa: BLE001 - isolate sample-level failures
                 for metric_ref in metric_refs:
@@ -1271,6 +1491,9 @@ class EvalRunResult:
     runs: tuple["EvalRunResult", ...] = ()
     comparison: ComparisonResult | None = None
     report: Report | None = None
+    compare_registry: ComponentRegistry | None = None
+    compare_aggregator: Any = None
+    compare_aggregators: Any = None
 
     def __post_init__(self) -> None:
         if not self.run_ids:
@@ -1280,7 +1503,12 @@ class EvalRunResult:
         if self.comparison is not None:
             payload = self.comparison.as_dict()
         else:
-            payload = self.ledger.compare([self.run_id]).as_dict()
+            payload = self.ledger.compare(
+                [self.run_id],
+                registry=self.compare_registry,
+                aggregator=self.compare_aggregator,
+                aggregators=self.compare_aggregators,
+            ).as_dict()
         payload["run_id"] = self.run_id
         if self.report is not None:
             payload["report"] = self.report.model_dump(mode="json")
@@ -1308,6 +1536,7 @@ def _build_evaluations(
                     execution_ref=execution.test_ref,
                     input=source.input,
                     reference=source.reference,
+                    metadata=dict(source.metadata),
                     prediction=execution.prediction,
                     status=execution.status,
                     usage=dict(execution.usage),
@@ -1327,6 +1556,7 @@ def _build_evaluations(
                 execution_ref=execution.test_ref,
                 input=sample.input,
                 reference=sample.reference,
+                metadata=dict(sample.metadata),
                 prediction=execution.prediction,
                 status=execution.status,
                 usage=dict(execution.usage),
@@ -1342,6 +1572,7 @@ def _run_one_seed(
     seed: int,
     benchmark_id: str,
     dataset_record: ComponentRecord,
+    dataset_content: str,
     samples: Sequence[Sample],
     test_record: ComponentRecord,
     evaluator_records: Sequence[ComponentRecord],
@@ -1363,6 +1594,7 @@ def _run_one_seed(
         seed=seed,
         benchmark_id=benchmark_id,
         dataset=dataset_record.ref,
+        dataset_content_digest=dataset_content,
         test=test_record.ref,
         evaluators=[record.ref for record in evaluator_records],
         metrics=list(metric_refs),
@@ -1393,6 +1625,8 @@ def _run_one_seed(
         executions=executions,
         evaluations=evaluations,
         evaluator_records=evaluator_records,
+        registry=registry,
+        strict_lock=strict_lock,
     )
     ledger.save_evaluations(manifest.run_id, evaluations)
     ledger.save_metric_results(manifest.run_id, metric_results)
@@ -1413,6 +1647,9 @@ def _run_one_seed(
         metric_results=metric_results,
         ledger=ledger,
         report=report,
+        compare_registry=registry,
+        compare_aggregator=aggregator,
+        compare_aggregators=aggregators,
     )
 
 
@@ -1478,6 +1715,7 @@ def eval_run(
     )
     raw_samples = dataset_record.target()
     samples = normalize_samples(raw_samples)
+    content_digest = dataset_content_digest(samples)
     test_record = resolve_component(
         test,
         expected_kind="test",
@@ -1532,6 +1770,7 @@ def eval_run(
             seed=seed_value,
             benchmark_id=benchmark_id,
             dataset_record=dataset_record,
+            dataset_content=content_digest,
             samples=samples,
             test_record=test_record,
             evaluator_records=evaluator_records,
@@ -1551,7 +1790,13 @@ def eval_run(
     if len(results) == 1:
         return results[0]
     primary = results[0]
-    comparison = active_ledger.compare([result.run_id for result in results])
+    comparison = active_ledger.compare(
+        [result.run_id for result in results],
+        registry=registry,
+        strict_lock=strict_lock,
+        aggregator=aggregator,
+        aggregators=aggregators,
+    )
     return EvalRunResult(
         run_id=primary.run_id,
         manifest=primary.manifest,
@@ -1563,6 +1808,9 @@ def eval_run(
         runs=tuple(results),
         comparison=comparison,
         report=primary.report,
+        compare_registry=registry,
+        compare_aggregator=aggregator,
+        compare_aggregators=aggregators,
     )
 
 
@@ -1583,6 +1831,8 @@ def re_eval(
         run_id,
         strict_lock=strict_lock,
         registry=registry,
+        allow_unresolved=True,
+        allow_metric_errors=True,
     )
     evaluator_records = _normalize_evaluators(
         evaluators,
@@ -1602,12 +1852,16 @@ def re_eval(
     if new_run_id == source_manifest.run_id:
         raise SchemaError("re_eval must write to a new run_id; source artifacts are immutable")
 
+    content_digest = source_manifest.dataset_content_digest
+    if content_digest is None:
+        content_digest = dataset_content_digest(source_evaluations)
     new_manifest = source_manifest.model_copy(
         update={
             "run_id": new_run_id,
             "created_at": datetime.now(UTC),
             "evaluators": [record.ref for record in evaluator_records],
             "metrics": list(metric_refs),
+            "dataset_content_digest": content_digest,
             "runtime_config_digest": sha256_obj(
                 {
                     "mode": "re_eval",
@@ -1638,6 +1892,8 @@ def re_eval(
         executions=copied_executions,
         evaluations=evaluations,
         evaluator_records=evaluator_records,
+        registry=registry,
+        strict_lock=strict_lock,
     )
     active_ledger.save_metric_results(new_manifest.run_id, metric_results)
     report = build_report(
@@ -1658,6 +1914,9 @@ def re_eval(
         ledger=active_ledger,
         reeval_of=source_manifest.run_id,
         report=report,
+        compare_registry=registry,
+        compare_aggregator=aggregator,
+        compare_aggregators=aggregators,
     )
 
 
@@ -1666,9 +1925,18 @@ def compare(
     *,
     ledger: ExperimentLedger | None = None,
     strict_lock: bool = False,
+    registry: ComponentRegistry | None = None,
+    aggregator: Any = None,
+    aggregators: Any = None,
 ) -> ComparisonResult:
     active_ledger = ledger if ledger is not None else ExperimentLedger()
-    return active_ledger.compare(run_ids, strict_lock=strict_lock)
+    return active_ledger.compare(
+        run_ids,
+        strict_lock=strict_lock,
+        registry=registry,
+        aggregator=aggregator,
+        aggregators=aggregators,
+    )
 
 
 __all__ = [

@@ -15,6 +15,8 @@ from .contracts import (
     SCHEMA_VERSION,
     Sample,
     Status,
+    dataset_content_digest,
+    sample_fingerprint,
 )
 from .decorators import aggregator, dataset, evaluator, metric, test
 from .errors import (
@@ -107,6 +109,7 @@ __all__ = [
     "build_report",
     "canonical_json",
     "compare",
+    "dataset_content_digest",
     "dataset",
     "default_registry",
     "eval_run",
@@ -116,6 +119,7 @@ __all__ = [
     "re_eval",
     "resolve_ref",
     "run_benchmark",
+    "sample_fingerprint",
     "sha256_bytes",
     "sha256_callable",
     "sha256_file",

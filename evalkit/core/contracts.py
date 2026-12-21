@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .errors import DigestMismatchError
+from .hashing import sha256_obj
 
 Status = Literal["ok", "partial", "failed", "timeout"]
 Direction = Literal["maximize", "minimize"]
@@ -59,6 +62,7 @@ class ExecutionRecord(_StrictModel):
     run_id: str
     sample_id: str
     test_ref: ArtifactRef
+    sample_fingerprint: str | None = None
     status: Status
     prediction: dict[str, Any] = Field(default_factory=dict)
     trace_ref: str | None = None
@@ -74,6 +78,7 @@ class EvaluationRecord(_StrictModel):
     execution_ref: ArtifactRef
     input: dict[str, Any]
     reference: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
     prediction: dict[str, Any]
     status: Status
     usage: dict[str, float] = Field(default_factory=dict)
@@ -87,6 +92,13 @@ class MetricSpec(_FrozenStrictModel):
     value_range: tuple[float, float] = (0.0, 1.0)
     missing_policy: MissingPolicy = "skip"
     aggregation: Aggregation = "mean"
+
+    @model_validator(mode="after")
+    def _validate_value_range(self) -> "MetricSpec":
+        low, high = self.value_range
+        if not (math.isfinite(low) and math.isfinite(high)) or low > high:
+            raise ValueError("value_range must be finite with low <= high")
+        return self
 
 
 class MetricResult(_StrictModel):
@@ -124,6 +136,7 @@ class RunManifest(_FrozenStrictModel):
     seed: int
     benchmark_id: str
     dataset: ArtifactRef
+    dataset_content_digest: str | None = None
     test: ArtifactRef
     evaluators: list[ArtifactRef]
     metrics: list[ArtifactRef]
@@ -132,6 +145,30 @@ class RunManifest(_FrozenStrictModel):
     runtime_config_digest: str
     env_digest: str
     judge_config: dict[str, Any] | None = None
+
+
+def sample_fingerprint(
+    input: dict[str, Any],
+    reference: dict[str, Any] | None,
+) -> str:
+    """Canonical digest of the content that determines a sample's execution."""
+    return sha256_obj({"input": input, "reference": reference})
+
+
+def dataset_content_digest(
+    records: Sequence[Sample | EvaluationRecord],
+) -> str:
+    """Canonical digest over sample content persisted in manifests/evaluations."""
+    items = [
+        {
+            "sample_id": record.sample_id,
+            "input": record.input,
+            "reference": record.reference,
+            "metadata": record.metadata,
+        }
+        for record in sorted(records, key=lambda item: item.sample_id)
+    ]
+    return sha256_obj(items)
 
 
 __all__ = [
@@ -149,4 +186,6 @@ __all__ = [
     "SCHEMA_VERSION",
     "Sample",
     "Status",
+    "dataset_content_digest",
+    "sample_fingerprint",
 ]

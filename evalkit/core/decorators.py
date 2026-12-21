@@ -32,13 +32,16 @@ def _apply(
     version: str,
     registry: ComponentRegistry | None,
     metadata: dict[str, Any],
+    config: Any = None,
 ) -> F:
     if not callable(func):
         raise SchemaError(f"@{kind} can only decorate callables")
+    if config is not None:
+        metadata = {**metadata, "config": config}
     ref = ArtifactRef(
         artifact_id=artifact_id,
         version=version,
-        digest=sha256_callable(func),
+        digest=sha256_callable(func, config=config),
     )
     active_registry = registry if registry is not None else default_registry
     record = active_registry.register(kind, ref, func, metadata=metadata)
@@ -52,10 +55,11 @@ def dataset(
     artifact_id: str,
     version: str = "1.0.0",
     *,
+    config: Any = None,
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     def decorator(func: F) -> F:
-        return _apply("dataset", func, artifact_id, version, registry, {})
+        return _apply("dataset", func, artifact_id, version, registry, {}, config=config)
 
     return decorator
 
@@ -64,10 +68,11 @@ def test(
     artifact_id: str,
     version: str = "1.0.0",
     *,
+    config: Any = None,
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     def decorator(func: F) -> F:
-        return _apply("test", func, artifact_id, version, registry, {})
+        return _apply("test", func, artifact_id, version, registry, {}, config=config)
 
     return decorator
 
@@ -80,6 +85,7 @@ def metric(
     value_range: tuple[float, float] = (0.0, 1.0),
     missing_policy: MissingPolicy = "skip",
     aggregation: Aggregation = "mean",
+    config: Any = None,
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     spec = MetricSpec(
@@ -92,7 +98,15 @@ def metric(
     )
 
     def decorator(func: F) -> F:
-        return _apply("metric", func, artifact_id, version, registry, {"spec": spec})
+        return _apply(
+            "metric",
+            func,
+            artifact_id,
+            version,
+            registry,
+            {"spec": spec},
+            config=config,
+        )
 
     return decorator
 
@@ -102,12 +116,21 @@ def evaluator(
     version: str = "1.0.0",
     *,
     metrics: Sequence[Callable[..., Any] | ArtifactRef] = (),
+    config: Any = None,
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     metric_refs = tuple(_normalize_metric_ref(item) for item in metrics)
 
     def decorator(func: F) -> F:
-        return _apply("evaluator", func, artifact_id, version, registry, {"metrics": metric_refs})
+        return _apply(
+            "evaluator",
+            func,
+            artifact_id,
+            version,
+            registry,
+            {"metrics": metric_refs},
+            config=config,
+        )
 
     return decorator
 
@@ -116,11 +139,22 @@ def aggregator(
     artifact_id: str,
     version: str = "1.0.0",
     *,
+    config: Any = None,
     registry: ComponentRegistry | None = None,
     **options: Any,
 ) -> Callable[[F], F]:
+    effective_config = config if config is not None else (dict(options) or None)
+
     def decorator(func: F) -> F:
-        return _apply("aggregator", func, artifact_id, version, registry, {"options": dict(options)})
+        return _apply(
+            "aggregator",
+            func,
+            artifact_id,
+            version,
+            registry,
+            {"options": dict(options)},
+            config=effective_config,
+        )
 
     return decorator
 

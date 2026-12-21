@@ -75,6 +75,8 @@ def load_data():
 
 
 class Target:
+    __evalkit_fingerprint__ = "test-cli-rag-target-v1"
+
     def run(self, request: RagQaInput):
         if MARKER is not None:
             with Path(MARKER).open("a", encoding="utf-8") as handle:
@@ -135,6 +137,8 @@ def load_data():
 
 
 class Target:
+    __evalkit_fingerprint__ = "test-cli-ie-target-v1"
+
     def run(self, request: IEInput):
         return REFERENCE
 
@@ -440,6 +444,8 @@ def test_cli_verify_accepts_valid_and_rejects_tampered_digest(
         [
             "verify",
             "cli-verify-run",
+            "--script",
+            str(script),
             "--output-dir",
             str(runs),
         ],
@@ -459,6 +465,8 @@ def test_cli_verify_accepts_valid_and_rejects_tampered_digest(
         [
             "verify",
             "cli-verify-run",
+            "--script",
+            str(script),
             "--output-dir",
             str(runs),
         ],

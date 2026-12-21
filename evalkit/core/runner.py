@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from .contracts import ArtifactRef, ExecutionRecord, Sample, Status
+from .contracts import ArtifactRef, ExecutionRecord, Sample, Status, sample_fingerprint
 from .errors import DigestMismatchError, SchemaError
 from .hashing import canonical_json, sha256_callable, sha256_obj
 from .registry import (
@@ -113,7 +113,8 @@ def resolve_component(
             raise SchemaError(
                 f"Expected a {expected_kind} component, got {record.kind}"
             )
-        actual = sha256_callable(record.target)
+        config = record.metadata.get("config") if isinstance(record.metadata, Mapping) else None
+        actual = sha256_callable(record.target, config=config)
         if actual != record.ref.digest:
             raise DigestMismatchError(
                 f"Stored digest for {record.ref.artifact_id}@{record.ref.version} "
@@ -142,7 +143,9 @@ def resolve_component(
             raise SchemaError(
                 f"Expected a {expected_kind} component, got {kind!r}"
             )
-        actual = sha256_callable(component)
+        metadata = getattr(component, "__evalkit_metadata__", None) or {}
+        config = metadata.get("config") if isinstance(metadata, Mapping) else None
+        actual = sha256_callable(component, config=config)
         if actual != ref.digest:
             raise DigestMismatchError(
                 f"Component digest for {ref.artifact_id}@{ref.version} does not match "
@@ -150,7 +153,6 @@ def resolve_component(
                 expected=ref.digest,
                 actual=actual,
             )
-        metadata = getattr(component, "__evalkit_metadata__", None) or {}
         return ComponentRecord(
             kind=expected_kind,
             ref=ref,
@@ -375,20 +377,34 @@ class Runner(ABC):
                 raise SchemaError("timeout_s must be a positive number or None")
             effective_timeout = float(effective_timeout)
 
-        existing_ok: dict[tuple[str, str, str], ExecutionRecord] = {}
+        fingerprints = [
+            sample_fingerprint(sample.input, sample.reference)
+            for sample in normalized_samples
+        ]
+        existing_ok: dict[tuple[str, str, str, str], ExecutionRecord] = {}
         if ledger is not None:
             existing_records = ledger.load_executions(run_id, strict_lock=strict_lock)
             for record in existing_records:
-                if record.status != "ok":
+                if record.status != "ok" or record.sample_fingerprint is None:
                     continue
-                key = (record.run_id, record.sample_id, record.test_ref.digest)
+                key = (
+                    record.run_id,
+                    record.sample_id,
+                    record.test_ref.digest,
+                    record.sample_fingerprint,
+                )
                 if record.run_id == run_id and record.test_ref.digest == test_record.ref.digest:
                     existing_ok[key] = record
 
         records: list[ExecutionRecord | None] = [None] * len(normalized_samples)
         pending: list[tuple[int, Sample, Path | None]] = []
         for index, sample in enumerate(normalized_samples):
-            key = (run_id, sample.sample_id, test_record.ref.digest)
+            key = (
+                run_id,
+                sample.sample_id,
+                test_record.ref.digest,
+                fingerprints[index],
+            )
             reused = existing_ok.get(key)
             if reused is not None:
                 records[index] = reused
@@ -417,6 +433,7 @@ class Runner(ABC):
                 run_id=run_id,
                 sample_id=sample.sample_id,
                 test_ref=test_record.ref,
+                sample_fingerprint=fingerprints[index],
                 status=outcome.status,
                 prediction=outcome.prediction,
                 trace_ref=outcome.trace_ref,
@@ -457,7 +474,13 @@ def _safe_name(value: str) -> str:
 
 
 class LocalRunner(Runner):
-    """In-process runner using daemon worker threads for concurrency and timeout."""
+    """In-process runner using daemon worker threads for concurrency and timeout.
+
+    Timeouts are observational only: when a sample exceeds ``timeout_s`` the
+    ledger records ``status="timeout"``, but the daemon worker thread is not
+    cancelled and may keep running side effects. Use ``MultiprocessingRunner``
+    when a hard timeout or cancellation isolation is required.
+    """
 
     runtime_name: RunnerName = "local"
 

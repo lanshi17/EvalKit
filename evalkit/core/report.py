@@ -48,6 +48,8 @@ def _metric_spec(
     try:
         record = active.resolve_ref(ref, kind="metric", strict_lock=strict_lock)
     except ArtifactNotFoundError:
+        if strict_lock:
+            raise
         return MetricSpec(
             metric_id=ref.artifact_id,
             version=ref.version,
@@ -72,7 +74,8 @@ def _normalize_aggregator(
     if isinstance(component, ComponentRecord):
         if component.kind != "aggregator":
             raise SchemaError(f"Expected an aggregator component, got {component.kind}")
-        actual = sha256_callable(component.target)
+        config = component.metadata.get("config") if isinstance(component.metadata, Mapping) else None
+        actual = sha256_callable(component.target, config=config)
         if not hmac.compare_digest(actual, component.ref.digest):
             raise DigestMismatchError(
                 f"Stored digest for {component.ref.artifact_id}@{component.ref.version} "
@@ -92,7 +95,9 @@ def _normalize_aggregator(
             raise SchemaError(
                 "An aggregator must be decorated with @aggregator or resolve to a registry record"
             )
-        actual = sha256_callable(component)
+        metadata = getattr(component, "__evalkit_metadata__", None) or {}
+        config = metadata.get("config") if isinstance(metadata, Mapping) else None
+        actual = sha256_callable(component, config=config)
         if not hmac.compare_digest(actual, ref.digest):
             raise DigestMismatchError(
                 f"Component digest for {ref.artifact_id}@{ref.version} does not match "
@@ -203,53 +208,65 @@ def _builtin_aggregate(
                 break
             raw_weight = result.details.get("weight") if result.details else None
             if raw_weight is None:
-                weights = []
-                break
+                raise SchemaError(
+                    f"weighted_mean aggregation for {spec.metric_id}@{spec.version} "
+                    "requires details.weight on every included sample"
+                )
             try:
                 weight = _finite_number(raw_weight, label="weight")
             except SchemaError:
-                weights = []
-                break
+                raise
             if weight < 0:
-                weights = []
-                break
+                raise SchemaError(
+                    f"weighted_mean aggregation for {spec.metric_id}@{spec.version} "
+                    "requires non-negative details.weight values"
+                )
             weights.append(weight)
         total_weight = math.fsum(weights) if weights else 0.0
         if weights and len(weights) == len(scores) and total_weight > 0:
             value = math.fsum(score * weight for score, weight in zip(scores, weights)) / total_weight
             return value, {"method": "weighted_mean", "weight_total": total_weight}
-        return _mean(scores), {"method": "mean", "fallback": "weighted_mean"}
+        raise SchemaError(
+            f"weighted_mean aggregation for {spec.metric_id}@{spec.version} "
+            "requires a positive total weight"
+        )
     if spec.aggregation == "micro_f1":
         totals = {"tp": 0.0, "fp": 0.0, "fn": 0.0}
         usable = bool(entries)
         for _, result in entries:
             if result is None:
-                usable = False
-                break
+                raise SchemaError(
+                    f"micro_f1 aggregation for {spec.metric_id}@{spec.version} "
+                    "requires tp/fp/fn details on every included sample"
+                )
             details = result.details or {}
             for key in totals:
                 raw = details.get(key)
                 if raw is None:
-                    usable = False
-                    break
+                    raise SchemaError(
+                        f"micro_f1 aggregation for {spec.metric_id}@{spec.version} "
+                        f"requires details.{key} on every included sample"
+                    )
                 try:
                     amount = _finite_number(raw, label=key)
                 except SchemaError:
-                    usable = False
-                    break
+                    raise
                 if amount < 0:
-                    usable = False
-                    break
+                    raise SchemaError(
+                        f"micro_f1 aggregation for {spec.metric_id}@{spec.version} "
+                        f"requires non-negative details.{key} values"
+                    )
                 totals[key] += amount
-            if not usable:
-                break
         if usable:
             denominator = 2.0 * totals["tp"] + totals["fp"] + totals["fn"]
             value = (2.0 * totals["tp"] / denominator) if denominator > 0 else 0.0
             return value, {"method": "micro_f1", **totals}
-        return _mean(scores), {"method": "mean", "fallback": "micro_f1"}
+        raise SchemaError(
+            f"micro_f1 aggregation for {spec.metric_id}@{spec.version} "
+            "requires at least one included sample"
+        )
     if spec.aggregation == "macro_f1":
-        return _mean(scores), {"method": "macro_f1", "fallback": "mean_of_scores"}
+        return _mean(scores), {"method": "macro_f1"}
     return _mean(scores), {"method": "mean"}
 
 
@@ -385,7 +402,23 @@ def _aggregate_metric(
                 aggregator_ref=aggregator_ref,
                 details=details,
             )
-    value, method_details = _builtin_aggregate(spec, entries, scores)
+    try:
+        value, method_details = _builtin_aggregate(spec, entries, scores)
+    except Exception as exc:  # noqa: BLE001 - isolate aggregation contract failures
+        details["error"] = {"type": type(exc).__name__, "message": str(exc)}
+        return MetricReport(
+            metric_ref=ref,
+            aggregation=spec.aggregation,
+            direction=spec.direction,
+            value=None,
+            status="error",
+            sample_count=len(results),
+            ok_count=ok_count,
+            skipped_count=skipped_count,
+            error_count=error_count,
+            aggregator_ref=None,
+            details=details,
+        )
     details.update(method_details)
     return MetricReport(
         metric_ref=ref,

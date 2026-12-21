@@ -304,7 +304,8 @@ def test_decorators_register_and_preserve_callable() -> None:
     ):
         ref = func.__evalkit_ref__
         assert isinstance(ref, ArtifactRef)
-        assert ref.digest == sha256_callable(func)
+        expected_config = {"method": "mean"} if func is aggregate else None
+        assert ref.digest == sha256_callable(func, config=expected_config)
         assert func.__evalkit_kind__ == expected_kind
         record = registry.resolve_ref(ref)
         assert record.target is func
