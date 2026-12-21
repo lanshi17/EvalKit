@@ -27,6 +27,9 @@ from .core import (
     Sample,
     SchemaError,
     VersionLockError,
+    call_with_seed,
+    current_seed_context,
+    derive_sample_seed,
     aggregator,
     build_report,
     compare,
@@ -40,9 +43,11 @@ from .core import (
     run_benchmark,
     sample_fingerprint,
     test,
+    test_consumes_seed,
+    target_consumes_seed,
 )
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 __all__ = [
     "ArtifactNotFoundError",
@@ -73,9 +78,12 @@ __all__ = [
     "VersionLockError",
     "aggregator",
     "build_report",
+    "call_with_seed",
     "compare",
+    "current_seed_context",
     "dataset_content_digest",
     "dataset",
+    "derive_sample_seed",
     "eval_run",
     "evaluator",
     "load_benchmark",
@@ -84,5 +92,7 @@ __all__ = [
     "run_benchmark",
     "sample_fingerprint",
     "test",
+    "test_consumes_seed",
+    "target_consumes_seed",
     "__version__",
 ]

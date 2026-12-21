@@ -161,10 +161,13 @@ class RunManifest(BaseModel):
 - 统计区间：多 seed 对比在 `mean`/`std` 之上附加 95% 置信区间 `ci95_low`/`ci95_high`；多 run 使用 seed 均值与 t 分布临界值，单 run 使用样本分数，样本数不足 2 时为 `null`。
 - 数据集内容锁定：`RunManifest.dataset_content_digest` 覆盖排序后的样本 `sample_id`/`input`/`reference`/`metadata`；`ExecutionRecord.sample_fingerprint` 覆盖 `input`+`reference`。断点复用键包含 `sample_fingerprint`；`strict_lock=True` 的 `verify` 重算二者并拒绝缺失或不匹配。同一 `run_id` 下数据集内容变化会因 manifest identity 冲突 fail-closed。
 - 严格解析：`verify` 的 `strict_lock=True` 要求 manifest 中每个 dataset/test/evaluator/metric（以及 report 引用的 aggregator）都能在 registry 中解析并重算 digest；未解析默认失败，离线核验需显式 `allow_unresolved=True` 或 CLI `--allow-unresolved`。
+- 账本完整性：`strict_lock=True` 的 `verify` 要求 run 目录存在 `integrity.json` 且覆盖 `_RUN_FILES`；记录缺失、不可读、结构畸形或摘要不匹配一律抛 `DigestMismatchError`（缺失不再静默跳过）；仅显式 `allow_missing_integrity=True` / `--allow-missing-integrity` 允许对缺失/不可读（含 JSON 解析失败）降级告警并标记 `integrity_checked=false`，结构畸形与摘要不匹配不可豁免；非 strict 读取保持兼容。
 - 指标值约束：`MetricResult` 解析阶段按 `MetricSpec.value_range` 与非有限值约束校验，失败产生含 sample 与 metric 定位的 `SchemaError`，并作为样本级 metric error 隔离。
 - 指标错误门禁：`error` 状态 `MetricResult` 或 `error` 状态 `MetricReport` 默认使 CLI `run`/`re-eval` 返回非零退出码、`verify` 拒绝；显式 `--allow-metric-errors` / `allow_metric_errors=True` 放行。
 - 组件配置摘要：`sha256_callable(func, config=...)` 将规范 JSON 配置并入组件 digest；装饰器支持 `config=`（`@aggregator` 的 options 视为 config），注册/解析/校验都按 metadata 中的 config 重算，避免同源码不同配置共享 digest。
 - 目标指纹协议：`target` 可提供 `__evalkit_fingerprint__`（或既有 `fingerprint` 属性）或显式 `target_fingerprint`；不可确定性指纹化的对象（如依赖 `repr` 内存地址）默认抛 `SchemaError`。
+- Seed 贯通：`RunManifest.seed` 在 LocalRunner/MultiprocessingRunner 执行时显式传入，并以 `(seed, sample_id)` 确定性派生 per-sample seed；签名含 `seed`/`sample_seed` 的 test 收到注入值，执行上下文暴露 `current_seed_context()`，内置 RAG/IE adapter 将 seed 透传给声明参数的 target；旧 `_dispatch`/test 签名保持兼容；运行摘要/CLI 以 `seed_consumed` 标记是否声明消费 seed（未消费为 `false`）。
+- `env_digest` 边界：`RunManifest.env_digest` 仅覆盖运行时环境（Python/平台/machine）；依赖版本、git commit、PDF/解析器/Prompt/schema/HPO 等资产摘要必须写入显式 metadata/字段，不能依赖 `env_digest`。
 
 ## 4. 交互接口：装饰器与声明式双轨制
 
@@ -243,6 +246,7 @@ judge_config:
 - aggregator 接收通过 `missing_policy` 归一化后的有效 `score` 浮点列表，返回标量或 `{"score": ..., "details": ...}`。
 - 未指定自定义 aggregator 时，按 `MetricSpec.aggregation` 聚合：`mean` 为算术均值；`weighted_mean` 消费每个 `MetricResult.details["weight"]`（缺失/负值 fail-closed 为聚合 `error`，不静默回退 mean）；`micro_f1` 汇总 `details` 的 `tp`/`fp`/`fn` 后计算 `2tp/(2tp+fp+fn)`（缺字段 fail-closed 为聚合 `error`）；`macro_f1` 为有效样本分数均值。
 - `missing_policy`：`skip` 忽略 skipped/error；`zero` 将非 ok 结果按 0 分计入；`nan` 在存在缺失时输出 `value=null`/`status="skipped"`（canonical JSON 禁止 NaN 落盘）；`error` 输出 `value=null`/`status="error"`。
+- 口径语义：`mean`/`macro_f1` 对每个有效样本 `score` 等权平均（合法 `0.0` 计入）；不适用样本由指标返回 `skipped`/`score=None`；pooled 统计使用自定义 `@aggregator` 或 `micro_f1`/`details` 聚合，并在报告中记录口径。
 - `Report` 以 `report.json` 持久化并进入 ledger integrity；`re_eval` 重新生成新 run 的 Report，不修改源 run。
 - `compare` / `EvalRunResult.summary()` 与 Report 共用同一 `MetricSpec.aggregation`、`missing_policy` 与自定义 aggregator 语义，并在每指标输出 `aggregation`/`direction` 与 per-run `status`/`aggregator_ref`；`strict_lock` 下 metric spec 解析失败不再静默回退默认 `mean`。
 
@@ -301,6 +305,13 @@ judge_config:
 - strict verify 要求全部 manifest 引用可解析（显式 `--allow-unresolved` 可离线核验）；metric error 默认阻断 CLI 退出与 verify。
 - 组件 digest 纳入显式 `config`/aggregator options；`compare` 与 Report 共用 `MetricSpec` 聚合/缺失策略语义。
 - `MetricSpec.value_range` 解析期校验；CLI 脚本目录导入与 `--config`/`--summary-only`；目标指纹标准协议与 fail-closed 回退。
+
+### V1.1.1 账本完整性 fail-closed 与校验文档（TASK-010）
+
+- strict `verify` 缺少 `integrity.json` 时抛 `DigestMismatchError`，不再静默跳过文件完整性检查；CLI `verify` 对缺失或篡改账本返回非零结构化错误。
+- 显式 `--allow-missing-integrity` 才允许缺失/不可读完整性记录降级为告警并输出 `integrity_checked: false`；可读但摘要不匹配仍 fail-closed。
+- `LocalRunner`/`MultiprocessingRunner` 显式透传 run seed 与确定性 per-sample seed；摘要/CLI 输出 `seed_consumed`，未消费 seed 的旧 test/target 标记为 `false`。
+- README/USAGE 提供可直接执行的 `verify --script`/`--allow-unresolved` 示例，并说明多 seed `run_ids`/`reports` 与顶层 `report_path` 的区别、声明式 Benchmark 的 `target_fingerprint` 显式锁定方式，以及 `mean`/`skipped`/pooled 聚合口径。
 
 ## 7. 长期演进路线
 

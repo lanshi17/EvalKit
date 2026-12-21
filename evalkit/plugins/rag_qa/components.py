@@ -14,6 +14,7 @@ from evalkit.core import (
 from evalkit.core import evaluator as evaluator_decorator
 from evalkit.core import test as test_decorator
 from evalkit.core.hashing import sha256_obj
+from evalkit.core.runner import call_with_seed, current_seed_context
 
 from .judges import JudgeConfig, LLMJudge, validate_judge_config
 from .metrics import (
@@ -44,12 +45,30 @@ def _sample_payload(sample: Any) -> Mapping[str, Any]:
 
 
 def _invoke_rag_target(target: Any, request: RagQaInput) -> Any:
+    context = current_seed_context() or {}
+    seed = context.get("seed")
+    sample_seed = context.get("sample_seed")
     if hasattr(target, "run") and callable(getattr(target, "run")):
-        return target.run(request)
+        return call_with_seed(
+            target.run,
+            request,
+            seed=seed,
+            sample_seed=sample_seed,
+        )
     if hasattr(target, "query") and callable(getattr(target, "query")):
-        return target.query(request.question)
+        return call_with_seed(
+            target.query,
+            request.question,
+            seed=seed,
+            sample_seed=sample_seed,
+        )
     if callable(target):
-        return target(request)
+        return call_with_seed(
+            target,
+            request,
+            seed=seed,
+            sample_seed=sample_seed,
+        )
     raise SchemaError(
         "rag_qa target must expose .run(request), .query(question), or be callable"
     )

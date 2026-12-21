@@ -543,6 +543,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             ledger.run_dir(result.run_id) / "manifest.json"
         ),
         "summary": result.summary(),
+        "seed_consumed": bool(getattr(result, "seed_consumed", False)),
         "metric_summary": _metric_summary(result.report),
         "metric_error_count": metric_error_count,
         "report": (
@@ -737,6 +738,7 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
             ledger.run_dir(result.run_id) / "manifest.json"
         ),
         "summary": result.summary(),
+        "seed_consumed": bool(getattr(result, "seed_consumed", False)),
         "metric_summary": _metric_summary(result.report),
         "metric_error_count": metric_error_count,
         "report": (
@@ -799,7 +801,21 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         registry=registry,
         allow_unresolved=bool(getattr(args, "allow_unresolved", False)),
         allow_metric_errors=bool(getattr(args, "allow_metric_errors", False)),
+        allow_missing_integrity=bool(getattr(args, "allow_missing_integrity", False)),
     )
+    integrity_checked = ledger.integrity_checked(args.run_id)
+    warnings: list[dict[str, str]] = []
+    if not integrity_checked:
+        warnings.append(
+            {
+                "type": "IntegrityUnchecked",
+                "message": (
+                    f"Run {args.run_id!r} integrity.json is missing or unreadable; "
+                    "verified with allow_missing_integrity=True "
+                    "(integrity_checked=false)"
+                ),
+            }
+        )
     report_path = ledger.report_path(args.run_id)
     report = (
         ledger.load_report(args.run_id)
@@ -817,6 +833,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "execution_count": len(executions),
         "evaluation_count": len(evaluations),
         "metric_result_count": len(metric_results),
+        "integrity_checked": integrity_checked,
+        "warnings": warnings,
         "report_path": str(report_path),
         "report": report.model_dump(mode="json") if report is not None else None,
     }
@@ -931,6 +949,7 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--config", default=None)
     verify_parser.add_argument("--allow-unresolved", action="store_true")
     verify_parser.add_argument("--allow-metric-errors", action="store_true")
+    verify_parser.add_argument("--allow-missing-integrity", action="store_true")
     _add_common_output(verify_parser)
     verify_parser.set_defaults(handler=_cmd_verify)
     return parser

@@ -9,7 +9,7 @@ EvalKit is a lightweight, plugin-based evaluation toolkit for teams that need tr
 - **Reproducible by default** — frozen `RunManifest`s, digest-locked `ArtifactRef`s, seeds, environment digests, and `judge_config` audit metadata.
 - **Fail-closed, not best-effort** — tampered digests raise `DigestMismatchError`; strict mode never silently falls back to `latest`.
 - **Fast iteration** — zero-inference `re-eval` upgrades evaluators/metrics; multi-seed `compare` reports `mean`, `std`, 95% confidence intervals, `ok_count`, and `skipped_count`.
-- **Clean statistics** — failed/timeout samples are isolated as `skipped` instead of polluting valid-sample means.
+- **Clean statistics** — failed/timeout or otherwise inapplicable samples are isolated as `skipped` (`score=None`) instead of polluting means; `mean`/`macro_f1` average valid per-sample scores, while custom `@aggregator`/`micro_f1` cover pooled totals.
 - **Domain-neutral core** — `evalkit/core/` stays free of domain logic; RAG QA and IE ship as plugins, and your own plugins register via `evalkit.components` entry points.
 - **Declarative benchmarks** — the same registry accepts Python decorators and locked YAML/JSON benchmark specs; `@aggregator` components and built-in metric specs produce persisted `Report`s.
 - **Laptop to HPC** — one `Runner` contract across local, multiprocessing, and optional Slurm execution (including dry-run script generation and failed-shard recovery).
@@ -40,7 +40,8 @@ python3 -m venv --system-site-packages .venv
 # Run a RAG QA or IE experiment (script provides dataset + target)
 .venv/bin/evalkit run --plugin rag_qa --script my_experiment.py --mode e2e --seeds 42 2026
 
-# Run a locked declarative benchmark (YAML/JSON component refs)
+# Run a locked declarative benchmark (YAML/JSON component refs);
+# set target_fingerprint in the spec or pass --target-fingerprint to lock the cache target.
 .venv/bin/evalkit run --benchmark bench.yaml --script my_experiment.py
 
 # Inspect a Slurm job script without submitting it
@@ -49,10 +50,12 @@ python3 -m venv --system-site-packages .venv
 # Re-score cached predictions, compare runs, and verify audit integrity
 .venv/bin/evalkit re-eval <RUN_ID> --evaluator <EVALUATOR_ID> --evaluator-version <VERSION>
 .venv/bin/evalkit compare <RUN_ID_A> <RUN_ID_B>
-.venv/bin/evalkit verify <RUN_ID>
+.venv/bin/evalkit verify <RUN_ID> --script my_experiment.py
+# Offline audit when component definitions are not loaded
+.venv/bin/evalkit verify <RUN_ID> --allow-unresolved
 ```
 
-All commands write runs under `.evalkit/runs` by default (`--output-dir` to override) and emit machine-readable JSON. Use `--summary-only` for compact run payloads; `run`/`re-eval` fail closed on metric errors unless `--allow-metric-errors` is passed, and `verify` requires all manifest references to resolve unless `--allow-unresolved` is passed.
+All commands write runs under `.evalkit/runs` by default (`--output-dir` to override) and emit machine-readable JSON. Use `--summary-only` for compact run payloads; `run`/`re-eval` fail closed on metric errors unless `--allow-metric-errors` is passed. Strict `verify` requires component definitions via `--script`/plugins so all manifest references resolve, unless `--allow-unresolved` is passed; it also requires `integrity.json` and fails with `DigestMismatchError` if that record is missing or unreadable or if any covered ledger file was modified (explicit `--allow-missing-integrity` degrades with a warning and `integrity_checked: false`). For multi-seed `run`, top-level `run_id`/`manifest`/`summary`/`report`/`report_path` describe the primary (first) seed; use `run_ids` and `reports` for every seed. Run seeds are passed to tests/adapters accepting `seed`/`sample_seed`; summaries and CLI output report `seed_consumed` (`false` for legacy tests/targets that do not consume seed).
 
 ## Learn More
 
@@ -67,4 +70,4 @@ All commands write runs under `.evalkit/runs` by default (`--output-dir` to over
 
 ## Status
 
-V1.0 baseline plus completion contracts (TASK-008) and V1.1 fail-closed hardening (TASK-009): **61 tests passing** across PR-1 to PR-5, V1 completion, and V1.1 hardening suites. No CI/type/lint configuration yet; checks are local-only. Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
+V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), and V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3): **70 tests passing** across PR-1 to PR-5, V1 completion, V1.1 hardening, and V1.2 integrity/seed regression suites. No CI/type/lint configuration yet; checks are local-only. Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.

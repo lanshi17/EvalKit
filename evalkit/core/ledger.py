@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import inspect
 import json
 import math
 import os
@@ -54,6 +55,8 @@ from .runner import (
     _write_trace_jsonl,
     normalize_samples,
     resolve_component,
+    test_consumes_seed,
+    target_consumes_seed,
 )
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -651,6 +654,7 @@ class ExperimentLedger:
         self.root = Path(chosen)
         self.base_dir = self.root
         self.runs_dir = self.root
+        self._integrity_results: dict[str, bool] = {}
 
     def _validate_run_id(self, run_id: str) -> str:
         if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
@@ -686,14 +690,33 @@ class ExperimentLedger:
             canonical_json(payload),
         )
 
-    def _verify_integrity(self, run_id: str) -> None:
+    def _verify_integrity(
+        self,
+        run_id: str,
+        *,
+        allow_missing_integrity: bool = False,
+    ) -> bool:
         directory = self.run_dir(run_id)
+        self._integrity_results.pop(run_id, None)
+        if not directory.is_dir():
+            raise ArtifactNotFoundError(f"Run not found: {run_id!r}")
         integrity_path = directory / "integrity.json"
         if not integrity_path.is_file():
-            return
+            if allow_missing_integrity:
+                self._integrity_results[run_id] = False
+                return False
+            raise DigestMismatchError(
+                f"Run {run_id!r} is missing integrity.json; "
+                "persisted files cannot be verified",
+                expected=None,
+                actual=None,
+            )
         try:
             payload = json.loads(integrity_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
+            if allow_missing_integrity:
+                self._integrity_results[run_id] = False
+                return False
             raise DigestMismatchError(
                 f"Run integrity record is unreadable for {run_id!r}: {exc}",
                 expected=None,
@@ -730,6 +753,22 @@ class ExperimentLedger:
                     expected=expected if isinstance(expected, str) else None,
                     actual=None,
                 )
+        self._integrity_results[run_id] = True
+        return True
+
+    def integrity_checked(self, run_id: str) -> bool:
+        """Return whether the last verification checked a valid integrity record."""
+        if run_id in self._integrity_results:
+            return self._integrity_results[run_id]
+        directory = self.run_dir(run_id)
+        integrity_path = directory / "integrity.json"
+        if not integrity_path.is_file():
+            return False
+        try:
+            payload = json.loads(integrity_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(payload, dict) and isinstance(payload.get("files"), dict)
 
     def save_manifest(self, manifest: RunManifest) -> RunManifest:
         if not isinstance(manifest, RunManifest):
@@ -751,10 +790,19 @@ class ExperimentLedger:
         self._refresh_integrity(manifest.run_id)
         return manifest
 
-    def load_manifest(self, run_id: str, *, strict_lock: bool = False) -> RunManifest:
+    def load_manifest(
+        self,
+        run_id: str,
+        *,
+        strict_lock: bool = False,
+        allow_missing_integrity: bool = False,
+    ) -> RunManifest:
         directory = self.run_dir(run_id)
         if strict_lock:
-            self._verify_integrity(run_id)
+            self._verify_integrity(
+                run_id,
+                allow_missing_integrity=allow_missing_integrity,
+            )
         path = directory / "manifest.json"
         if not path.is_file():
             raise ArtifactNotFoundError(f"Run not found: {run_id!r}")
@@ -775,9 +823,13 @@ class ExperimentLedger:
         model_type: Any,
         *,
         strict_lock: bool,
+        allow_missing_integrity: bool = False,
     ) -> list[Any]:
         if strict_lock:
-            self._verify_integrity(run_id)
+            self._verify_integrity(
+                run_id,
+                allow_missing_integrity=allow_missing_integrity,
+            )
         path = self.run_dir(run_id) / filename
         if not path.is_file():
             return []
@@ -803,12 +855,14 @@ class ExperimentLedger:
         run_id: str,
         *,
         strict_lock: bool = False,
+        allow_missing_integrity: bool = False,
     ) -> list[ExecutionRecord]:
         records = self._read_jsonl(
             run_id,
             "executions.jsonl",
             ExecutionRecord,
             strict_lock=strict_lock,
+            allow_missing_integrity=allow_missing_integrity,
         )
         for record in records:
             if record.run_id != run_id:
@@ -855,12 +909,14 @@ class ExperimentLedger:
         run_id: str,
         *,
         strict_lock: bool = False,
+        allow_missing_integrity: bool = False,
     ) -> list[EvaluationRecord]:
         return self._read_jsonl(
             run_id,
             "evaluations.jsonl",
             EvaluationRecord,
             strict_lock=strict_lock,
+            allow_missing_integrity=allow_missing_integrity,
         )
 
     def save_evaluations(
@@ -882,12 +938,14 @@ class ExperimentLedger:
         run_id: str,
         *,
         strict_lock: bool = False,
+        allow_missing_integrity: bool = False,
     ) -> list[MetricResult]:
         return self._read_jsonl(
             run_id,
             "metrics.jsonl",
             MetricResult,
             strict_lock=strict_lock,
+            allow_missing_integrity=allow_missing_integrity,
         )
 
     def save_metric_results(
@@ -925,9 +983,13 @@ class ExperimentLedger:
         run_id: str,
         *,
         strict_lock: bool = False,
+        allow_missing_integrity: bool = False,
     ) -> Report:
         if strict_lock:
-            self._verify_integrity(run_id)
+            self._verify_integrity(
+                run_id,
+                allow_missing_integrity=allow_missing_integrity,
+            )
         path = self.report_path(run_id)
         if not path.is_file():
             raise ArtifactNotFoundError(f"Report not found for run: {run_id!r}")
@@ -951,18 +1013,39 @@ class ExperimentLedger:
         registry: ComponentRegistry | None = None,
         allow_unresolved: bool = False,
         allow_metric_errors: bool = False,
+        allow_missing_integrity: bool = False,
     ) -> tuple[
         RunManifest,
         list[ExecutionRecord],
         list[EvaluationRecord],
         list[MetricResult],
     ]:
-        manifest = self.load_manifest(run_id, strict_lock=strict_lock)
-        executions = self.load_executions(run_id, strict_lock=strict_lock)
-        evaluations = self.load_evaluations(run_id, strict_lock=strict_lock)
-        metric_results = self.load_metric_results(run_id, strict_lock=strict_lock)
+        manifest = self.load_manifest(
+            run_id,
+            strict_lock=strict_lock,
+            allow_missing_integrity=allow_missing_integrity,
+        )
+        executions = self.load_executions(
+            run_id,
+            strict_lock=strict_lock,
+            allow_missing_integrity=allow_missing_integrity,
+        )
+        evaluations = self.load_evaluations(
+            run_id,
+            strict_lock=strict_lock,
+            allow_missing_integrity=allow_missing_integrity,
+        )
+        metric_results = self.load_metric_results(
+            run_id,
+            strict_lock=strict_lock,
+            allow_missing_integrity=allow_missing_integrity,
+        )
         report = (
-            self.load_report(run_id, strict_lock=strict_lock)
+            self.load_report(
+                run_id,
+                strict_lock=strict_lock,
+                allow_missing_integrity=allow_missing_integrity,
+            )
             if self.report_path(run_id).is_file()
             else None
         )
@@ -1032,7 +1115,11 @@ class ExperimentLedger:
                         actual=result.metric_ref.digest,
                     )
             if self.report_path(run_id).is_file():
-                report = self.load_report(run_id, strict_lock=strict_lock)
+                report = self.load_report(
+                    run_id,
+                    strict_lock=strict_lock,
+                    allow_missing_integrity=allow_missing_integrity,
+                )
                 for metric in report.metrics:
                     if manifest.metrics and not any(
                         _same_ref(metric.metric_ref, ref) for ref in manifest.metrics
@@ -1494,6 +1581,7 @@ class EvalRunResult:
     compare_registry: ComponentRegistry | None = None
     compare_aggregator: Any = None
     compare_aggregators: Any = None
+    seed_consumed: bool = False
 
     def __post_init__(self) -> None:
         if not self.run_ids:
@@ -1510,6 +1598,8 @@ class EvalRunResult:
                 aggregators=self.compare_aggregators,
             ).as_dict()
         payload["run_id"] = self.run_id
+        payload["seed"] = self.manifest.seed
+        payload["seed_consumed"] = bool(self.seed_consumed)
         if self.report is not None:
             payload["report"] = self.report.model_dump(mode="json")
         return payload
@@ -1609,6 +1699,12 @@ def _run_one_seed(
         judge_config=judge_config,
     )
     manifest = ledger.save_manifest(manifest)
+    run_kwargs: dict[str, Any] = {}
+    try:
+        if "seed" in inspect.signature(runner.run).parameters:
+            run_kwargs["seed"] = manifest.seed
+    except (TypeError, ValueError):
+        pass
     executions = runner.run(
         run_id=manifest.run_id,
         samples=samples,
@@ -1618,6 +1714,7 @@ def _run_one_seed(
         timeout_s=timeout_s,
         strict_lock=strict_lock,
         registry=registry,
+        **run_kwargs,
     )
     samples_by_id = {sample.sample_id: sample for sample in samples}
     evaluations = _build_evaluations(manifest, executions, samples_by_id)
@@ -1650,6 +1747,14 @@ def _run_one_seed(
         compare_registry=registry,
         compare_aggregator=aggregator,
         compare_aggregators=aggregators,
+        seed_consumed=bool(run_kwargs) and bool(
+            getattr(
+                runner,
+                "last_seed_consumed",
+                test_consumes_seed(test_record.target)
+                or target_consumes_seed(target),
+            )
+        ),
     )
 
 
@@ -1811,6 +1916,7 @@ def eval_run(
         compare_registry=registry,
         compare_aggregator=aggregator,
         compare_aggregators=aggregators,
+        seed_consumed=primary.seed_consumed,
     )
 
 
