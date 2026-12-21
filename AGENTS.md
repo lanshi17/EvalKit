@@ -22,20 +22,23 @@ Scope: 本仓库是 EvalKit 的实现仓库——面向多项目复用的通用 
 | V1 spec | [SPEC.md](SPEC.md) | V1 可观察行为、契约与验收条件。 |
 | Architecture baseline | [ARCH-001](docs/architecture/ARCH-001-evalkit-v1.md) | 所有者提供的 V1.0 设计基线；按 PR-1 至 PR-4 顺序实施。 |
 | Decisions | [docs/adr/](docs/adr/) | [ADR-001](docs/adr/ADR-001-core-contracts.md) core contracts；[ADR-002](docs/adr/ADR-002-v1-completion-contracts.md) V1 completion；[ADR-003](docs/adr/ADR-003-fail-closed-hardening.md) V1.1 fail-closed hardening；[ADR-004](docs/adr/ADR-004-integrity-fail-closed-docs.md) V1.1.1 integrity fail-closed/docs。 |
-| Task records | [docs/tasks/](docs/tasks/) | 初始化 [TASK-001](docs/tasks/TASK-001-bootstrap.md)、PR-1 [TASK-002](docs/tasks/TASK-002-pr1-core.md)、PR-2 [TASK-003](docs/tasks/TASK-003-pr2-runner-ledger.md)、PR-3 [TASK-004](docs/tasks/TASK-004-pr3-plugins.md)、PR-4 [TASK-005](docs/tasks/TASK-005-pr4-slurm.md)、PR-5 [TASK-006](docs/tasks/TASK-006-pr5-cli.md)、文档 [TASK-007](docs/tasks/TASK-007-usage-docs.md)、V1 completion [TASK-008](docs/tasks/TASK-008-v1-completion.md)、V1.1 加固 [TASK-009](docs/tasks/TASK-009-fail-closed-hardening.md)、V1.1.1 完整性修复 [TASK-010](docs/tasks/TASK-010-integrity-fail-closed-docs.md)。 |
-| Evidence | [docs/evidence/](docs/evidence/) | 初始化 [EVIDENCE-001](docs/evidence/EVIDENCE-001-bootstrap.md)、PR-1 [EVIDENCE-003](docs/evidence/EVIDENCE-003-pr1-core.md)、PR-2 [EVIDENCE-005](docs/evidence/EVIDENCE-005-pr2-runner-ledger.md)、PR-3 [EVIDENCE-007](docs/evidence/EVIDENCE-007-pr3-plugins.md)、PR-4 [EVIDENCE-010](docs/evidence/EVIDENCE-010-pr4-slurm.md)、PR-5 [EVIDENCE-013](docs/evidence/EVIDENCE-013-pr5-cli.md)、文档 [EVIDENCE-016](docs/evidence/EVIDENCE-016-usage-docs.md)、V1 completion [EVIDENCE-018](docs/evidence/EVIDENCE-018-v1-completion.md)、V1.1 加固 [EVIDENCE-021](docs/evidence/EVIDENCE-021-fail-closed-hardening.md)、V1.1.1 完整性修复 [EVIDENCE-024](docs/evidence/EVIDENCE-024-integrity-fail-closed-tests.md)。 |
+| Task records | [docs/tasks/](docs/tasks/) | 初始化 [TASK-001](docs/tasks/TASK-001-bootstrap.md)、PR-1 [TASK-002](docs/tasks/TASK-002-pr1-core.md)、PR-2 [TASK-003](docs/tasks/TASK-003-pr2-runner-ledger.md)、PR-3 [TASK-004](docs/tasks/TASK-004-pr3-plugins.md)、PR-4 [TASK-005](docs/tasks/TASK-005-pr4-slurm.md)、PR-5 [TASK-006](docs/tasks/TASK-006-pr5-cli.md)、文档 [TASK-007](docs/tasks/TASK-007-usage-docs.md)、V1 completion [TASK-008](docs/tasks/TASK-008-v1-completion.md)、V1.1 加固 [TASK-009](docs/tasks/TASK-009-fail-closed-hardening.md)、V1.1.1 完整性修复 [TASK-010](docs/tasks/TASK-010-integrity-fail-closed-docs.md)、CI 自动化 [TASK-011](docs/tasks/TASK-011-ci-automation.md)。 |
+| Evidence | [docs/evidence/](docs/evidence/) | 初始化 [EVIDENCE-001](docs/evidence/EVIDENCE-001-bootstrap.md)、PR-1 [EVIDENCE-003](docs/evidence/EVIDENCE-003-pr1-core.md)、PR-2 [EVIDENCE-005](docs/evidence/EVIDENCE-005-pr2-runner-ledger.md)、PR-3 [EVIDENCE-007](docs/evidence/EVIDENCE-007-pr3-plugins.md)、PR-4 [EVIDENCE-010](docs/evidence/EVIDENCE-010-pr4-slurm.md)、PR-5 [EVIDENCE-013](docs/evidence/EVIDENCE-013-pr5-cli.md)、文档 [EVIDENCE-016](docs/evidence/EVIDENCE-016-usage-docs.md)、V1 completion [EVIDENCE-018](docs/evidence/EVIDENCE-018-v1-completion.md)、V1.1 加固 [EVIDENCE-021](docs/evidence/EVIDENCE-021-fail-closed-hardening.md)、V1.1.1 完整性修复 [EVIDENCE-024](docs/evidence/EVIDENCE-024-integrity-fail-closed-tests.md)、CI 自动化 [EVIDENCE-027](docs/evidence/EVIDENCE-027-ci-workflow-tests.md)。 |
 | Implementation | [evalkit/](evalkit/) | PR-1 core kernel（contracts / errors / hashing / decorators / registry）、PR-2 执行/账本（runner / ledger）、PR-3 官方领域插件（plugins / rag_qa、plugins / ie）、PR-4 独立算力扩展（runtime_slurm）、PR-5 最小 CLI（cli / main.py）与 V1 completion（`evalkit/core/benchmark.py`、`evalkit/core/report.py`）；不要提前建立空壳目录。 |
+| CI / tooling | [.github/workflows/](.github/workflows/) | GitHub Actions：`.github/workflows/ci.yml`（测试/文档/隐私/构建）与 `release.yml`（`v*` tag → PyPI Trusted Publishing）；仓库内检查器为 `scripts/check-docs-links.py` 与 `scripts/secrets-scan.py`。 |
 
 ## Authoritative commands
 
-PR-1 至 PR-5 已添加 Python 包配置、`evalkit` CLI 入口、契约/e2e 测试命令与 `evalkit.components` 插件 entry points；V1 completion（TASK-008）增加 PyYAML 运行时依赖（YAML Benchmark）、`evalkit/core/benchmark.py` 与 `evalkit/core/report.py`。`runtime_slurm` 作为独立可选扩展（`evalkit[slurm]` / `evalkit[runtime_slurm]`）注册，安装和使用 core + plugins 不要求 Slurm 环境。尚无 CI、类型检查或 lint 配置。不要凭空发明未配置的命令。文档类改动从仓库根目录运行 BTAE 文档检查器：
+PR-1 至 PR-5 已添加 Python 包配置、`evalkit` CLI 入口、契约/e2e 测试命令与 `evalkit.components` 插件 entry points；V1 completion（TASK-008）增加 PyYAML 运行时依赖（YAML Benchmark）、`evalkit/core/benchmark.py` 与 `evalkit/core/report.py`。`runtime_slurm` 作为独立可选扩展（`evalkit[slurm]` / `evalkit[runtime_slurm]`）注册，安装和使用 core + plugins 不要求 Slurm 环境。GitHub Actions CI/release workflow 已由 TASK-011 配置；尚无类型检查或 lint 配置，不要凭空发明未配置的命令。文档类改动从仓库根目录运行仓库内文档检查器：
 
 | Purpose | Command |
 | --- | --- |
 | Install (editable + dev) | `python3 -m venv --system-site-packages .venv && .venv/bin/python -m pip install -e "evalkit[dev]"` |
 | CLI entry | `.venv/bin/evalkit --help`（`run` / `re-eval` / `compare` / `verify`） |
 | Test (contract + e2e gates) | `.venv/bin/python -m pytest -q evalkit/tests/` |
-| Docs links / backticked paths / BTAE IDs | `python3 "$BTAE_SKILL/scripts/check-docs-links.py" --root . --check-ids <paths>` |
+| Docs links / backticked paths / BTAE IDs | `python3 scripts/check-docs-links.py --root . --check-ids AGENTS.md SPEC.md README.md docs` |
+| CI gates (PR/push) | `.github/workflows/ci.yml`：pytest 矩阵、docs checker、`git diff --check`、secrets pattern scan、build + `twine check` |
+| Release (tags `v*`) | `.github/workflows/release.yml`：复用 CI、校验 tag==pyproject/`__version__`、build/twine check、PyPI Trusted Publishing（OIDC） |
 | Type/static | 未配置（没有 mypy/pyright 配置） |
 | Lint/format | 未配置（没有 ruff/flake8 配置） |
 
@@ -48,7 +51,7 @@ PR-1 至 PR-5 已添加 Python 包配置、`evalkit` CLI 入口、契约/e2e 测
 - 锁定规则：修改 core 契约、Manifest schema 或插件输出契约属于契约变更（至少 T2；T3 需要 ADR），必须在同一改动中更新 SPEC 与架构文档。
 - env_digest 边界：`RunManifest.env_digest` 仅覆盖运行时环境（Python 实现/版本、平台、machine 等）；依赖包版本、git commit、PDF/解析器/Prompt/schema/HPO 等资产摘要必须写入显式 metadata/字段，不能依赖 `env_digest` 表达。
 - Forbidden operations：仓库内写入密钥、破坏性 git 命令、访问生产数据、超出任务范围的网络副作用。
-- Protected CI：当前无 CI 配置；后续若加入受保护 workflow，不得擅自编辑，应给出补丁提案并将检查标为 `local-only`。
+- Protected CI：`.github/workflows/**` 为受保护路径；owner 已批准 TASK-011 新增 `ci.yml` 与 `release.yml`，后续修改仍须仓库所有者批准；发布使用 PyPI Trusted Publishing（`id-token` 权限设为 write），不在仓库写入长期 token。
 - Bindings/config：初始化阶段无；包配置与 entry_points 策略由 PR-1 及后续任务负责。
 
 ## Workflow and evidence

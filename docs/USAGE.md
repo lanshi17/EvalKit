@@ -28,7 +28,7 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/evalkit --help
 ```
 
-当前基线测试数量以 `pytest -q evalkit/tests/` 与 README Status 为准。仓库尚无 CI、类型检查或 lint 配置，相关检查属于 `local-only`。
+当前基线测试数量以 `pytest -q evalkit/tests/` 与 README Status 为准。GitHub Actions CI/release workflow 已配置（见 §11）；类型检查与 lint 尚未配置。
 
 ### 1.2 数据流心智模型
 
@@ -709,8 +709,16 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件；多个�
 ```bash
 .venv/bin/python -m pytest -q evalkit/tests/
 .venv/bin/evalkit --help
-python3 "$BTAE_SKILL/scripts/check-docs-links.py" --root . --check-ids AGENTS.md SPEC.md README.md docs
+python3 scripts/check-docs-links.py --root . --check-ids AGENTS.md SPEC.md README.md docs
+python3 scripts/secrets-scan.py --range origin/master..HEAD
 ```
+
+### 11.1 GitHub Actions CI 与发布
+
+- `.github/workflows/ci.yml`：在 pull request、`master` push、手动触发和 `workflow_call` 下运行 Python 3.11/3.14 pytest 矩阵、仓库内 docs checker、`git diff --check`、`scripts/secrets-scan.py` 变更范围扫描，以及 `python -m build` + `python -m twine check`。
+- `.github/workflows/release.yml`：推送 `v*` tag 时复用 CI，校验 `v<TAG>` 与 `evalkit/pyproject.toml`/`evalkit/__init__.py` 版本一致，构建并 `twine check`，通过 `pypa/gh-action-pypi-publish` 与 GitHub OIDC `id-token: write` 发布到 PyPI。
+- 一次性外部配置（仓库所有者完成）：在 PyPI 项目 `evalkit-core` 的 Trusted Publishers 添加 GitHub publisher（owner `lanshi17`、repo `EvalKit`、workflow `release.yml`、environment `pypi`），并在 GitHub 仓库创建 `pypi` environment（可加人工审批）。仓库不保存长期 PyPI token。
+- 本地复现 CI 的关键命令：`.venv/bin/python -m pytest -q evalkit/tests/`、`python3 scripts/check-docs-links.py --root . --check-ids AGENTS.md SPEC.md README.md docs`、`git diff --check`、`python3 scripts/secrets-scan.py --range origin/master..HEAD`、`python -m build --outdir evalkit/dist evalkit`。
 
 - 任务记录在 [docs/tasks/](tasks/)，验证证据在 [docs/evidence/](evidence/)。
 - 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md) 与 [ADR-003](adr/ADR-003-fail-closed-hardening.md)。
