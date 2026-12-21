@@ -1,0 +1,47 @@
+# EvalKit (`evalkit-core`)
+
+**Reproducible, plugin-based AI evaluation for real projects — without coupling core infrastructure to domain logic.**
+
+EvalKit locks each experiment's dataset, test, evaluator, and metric identities with SemVer + SHA-256, persists an auditable local ledger, isolates failed/timeout samples as skipped, and supports zero-inference re-scoring via `re-eval`.
+
+## Installation
+
+```bash
+pip install evalkit-core
+```
+
+Optional Slurm package metadata (no Slurm binaries required for core or plugins):
+
+```bash
+pip install "evalkit-core[slurm]"
+```
+
+## Features
+
+- **Core kernel**: Pydantic v2 contracts, canonical hashing, decorators, `ComponentRegistry`, `LocalRunner` / `MultiprocessingRunner`, `ExperimentLedger`.
+- **Official V1 plugins**: `rag_qa` (`retrieval_only`, `generation_only`, `e2e`) and `ie` (NER, relations, attributes, nested JSON with explicit alias maps).
+- **Optional Slurm extension**: deterministic job scripts, Job Array recovery, dry-run manifest parity.
+- **CLI**: `evalkit run`, `re-eval`, `compare`, and fail-closed `verify`.
+- **Reproducibility**: digest-locked `RunManifest`, `judge_config` audit fields, strict-lock verification, externalized JSONL traces.
+
+## Quick Start
+
+```bash
+evalkit --help
+evalkit run --plugin rag_qa --script my_experiment.py --mode e2e --seeds 42 2026
+evalkit re-eval <RUN_ID> --evaluator <EVALUATOR_ID> --evaluator-version <VERSION>
+evalkit compare <RUN_ID_A> <RUN_ID_B>
+evalkit verify <RUN_ID>
+```
+
+## Documentation
+
+- [Project README](https://github.com/lanshi17/EvalKit/blob/master/README.md)
+- [Usage Guide](https://github.com/lanshi17/EvalKit/blob/master/docs/USAGE.md)
+- [SPEC](https://github.com/lanshi17/EvalKit/blob/master/SPEC.md)
+- [Architecture baseline](https://github.com/lanshi17/EvalKit/blob/master/docs/architecture/ARCH-001-evalkit-v1.md)
+- [Repository governance](https://github.com/lanshi17/EvalKit/blob/master/AGENTS.md)
+
+## License
+
+Apache License 2.0.

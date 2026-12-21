@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -45,6 +46,22 @@ def _input(record: Any) -> Mapping[str, Any]:
     if value is None and isinstance(record, Mapping):
         value = record.get("input")
     return value if isinstance(value, Mapping) else {}
+
+
+def _latency_ms(record: Any) -> Any:
+    if hasattr(record, "latency_ms"):
+        return getattr(record, "latency_ms")
+    if isinstance(record, Mapping):
+        return record.get("latency_ms")
+    return None
+
+
+def _usage(record: Any) -> Any:
+    if hasattr(record, "usage"):
+        return getattr(record, "usage")
+    if isinstance(record, Mapping):
+        return record.get("usage")
+    return None
 
 
 def _string_list(value: Any) -> list[str]:
@@ -342,6 +359,73 @@ def compute_citation_precision(record: Any) -> dict[str, Any]:
     }
 
 
+def compute_latency_ms(record: Any) -> dict[str, Any]:
+    raw = _latency_ms(record)
+    if raw is None:
+        return {
+            "status": "skipped",
+            "score": None,
+            "details": {"reason": "missing_latency"},
+        }
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return {
+            "status": "skipped",
+            "score": None,
+            "details": {"reason": "invalid_latency"},
+        }
+    value = float(raw)
+    if not math.isfinite(value) or value < 0:
+        return {
+            "status": "skipped",
+            "score": None,
+            "details": {"reason": "invalid_latency"},
+        }
+    return {
+        "score": value,
+        "details": {"unit": "ms", "latency_ms": value},
+    }
+
+
+def compute_token_usage(record: Any) -> dict[str, Any]:
+    raw = _usage(record)
+    if not isinstance(raw, Mapping) or not raw:
+        return {
+            "status": "skipped",
+            "score": None,
+            "details": {"reason": "missing_usage"},
+        }
+    normalized: dict[str, float] = {}
+    for key, amount in raw.items():
+        if not isinstance(key, str) or not key:
+            return {
+                "status": "skipped",
+                "score": None,
+                "details": {"reason": "invalid_usage"},
+            }
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            return {
+                "status": "skipped",
+                "score": None,
+                "details": {"reason": "invalid_usage"},
+            }
+        value = float(amount)
+        if not math.isfinite(value) or value < 0:
+            return {
+                "status": "skipped",
+                "score": None,
+                "details": {"reason": "invalid_usage"},
+            }
+        normalized[key] = value
+    if "total_tokens" in normalized:
+        total = normalized["total_tokens"]
+    else:
+        total = math.fsum(normalized.values())
+    return {
+        "score": total,
+        "details": {"unit": "tokens", "total_tokens": total, "usage": normalized},
+    }
+
+
 def make_context_recall_metric(
     *,
     k: int = 3,
@@ -423,10 +507,52 @@ def make_citation_precision_metric(
     return metric_decorator(component_id, version=version, registry=registry)(metric_impl)
 
 
+def make_latency_metric(
+    *,
+    artifact_id: str | None = None,
+    version: str = "1.0.0",
+    registry: Any = None,
+):
+    component_id = artifact_id or "latency_ms"
+
+    def metric_impl(record):
+        return compute_latency_ms(record)
+
+    return metric_decorator(
+        component_id,
+        version=version,
+        direction="minimize",
+        value_range=(0.0, 1e12),
+        registry=registry,
+    )(metric_impl)
+
+
+def make_token_usage_metric(
+    *,
+    artifact_id: str | None = None,
+    version: str = "1.0.0",
+    registry: Any = None,
+):
+    component_id = artifact_id or "token_usage"
+
+    def metric_impl(record):
+        return compute_token_usage(record)
+
+    return metric_decorator(
+        component_id,
+        version=version,
+        direction="minimize",
+        value_range=(0.0, 1e12),
+        registry=registry,
+    )(metric_impl)
+
+
 context_recall_at_k = make_context_recall_metric()
 answer_correctness = make_answer_correctness_metric()
 faithfulness = make_faithfulness_metric()
 citation_precision = make_citation_precision_metric()
+latency_ms = make_latency_metric()
+token_usage = make_token_usage_metric()
 
 
 __all__ = [
@@ -438,10 +564,16 @@ __all__ = [
     "compute_citation_precision",
     "compute_context_recall",
     "compute_faithfulness",
+    "compute_latency_ms",
+    "compute_token_usage",
     "context_recall_at_k",
     "faithfulness",
+    "latency_ms",
     "make_answer_correctness_metric",
     "make_citation_precision_metric",
     "make_context_recall_metric",
     "make_faithfulness_metric",
+    "make_latency_metric",
+    "make_token_usage_metric",
+    "token_usage",
 ]

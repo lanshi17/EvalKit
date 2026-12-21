@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 RagQaMode = Literal["retrieval_only", "generation_only", "e2e"]
 RAG_QA_MODES: tuple[RagQaMode, ...] = ("retrieval_only", "generation_only", "e2e")
@@ -25,6 +26,26 @@ class RagQaOutput(_StrictModel):
     answer: str
     contexts: list[str] | None = None
     citations: list[str] | None = None
+    usage: dict[str, float] | None = None
+
+    @field_validator("usage", mode="before")
+    @classmethod
+    def _valid_usage(cls, value: Any) -> dict[str, float] | None:
+        if value is None:
+            return None
+        if not isinstance(value, Mapping):
+            raise ValueError("usage must be a mapping of names to non-negative numbers")
+        normalized: dict[str, float] = {}
+        for key, amount in value.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("usage keys must be non-empty strings")
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+                raise ValueError(f"usage value for {key!r} must be numeric")
+            number = float(amount)
+            if not math.isfinite(number) or number < 0:
+                raise ValueError(f"usage value for {key!r} must be finite and non-negative")
+            normalized[key] = number
+        return normalized
 
     def validate_for_mode(self, mode: RagQaMode) -> RagQaOutput:
         if mode not in RAG_QA_MODES:
@@ -57,6 +78,8 @@ def validate_rag_output(
         for field_name in ("contexts", "citations"):
             if hasattr(raw, field_name):
                 payload[field_name] = getattr(raw, field_name)
+        if hasattr(raw, "usage"):
+            payload["usage"] = getattr(raw, "usage")
         output = RagQaOutput.model_validate(payload)
     return output.validate_for_mode(mode)
 
@@ -67,6 +90,8 @@ def output_for_storage(output: RagQaOutput, mode: RagQaMode) -> dict[str, Any]:
     if mode in ("retrieval_only", "e2e"):
         payload["contexts"] = list(validated.contexts or [])
         payload["citations"] = list(validated.citations or [])
+    if validated.usage is not None:
+        payload["usage"] = dict(validated.usage)
     return payload
 
 

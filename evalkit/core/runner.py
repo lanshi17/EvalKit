@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import multiprocessing
 import queue
 import re
@@ -197,6 +198,27 @@ def _timeout_outcome(timeout_s: float, elapsed_ms: float) -> _Outcome:
     )
 
 
+def _consume_reserved_usage(prediction: dict[str, Any]) -> dict[str, float]:
+    if "usage" not in prediction:
+        return {}
+    raw = prediction.pop("usage")
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise SchemaError("Test usage must be a mapping of names to non-negative numbers")
+    usage: dict[str, float] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key:
+            raise SchemaError("Test usage keys must be non-empty strings")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SchemaError(f"Test usage value for {key!r} must be numeric")
+        number = float(value)
+        if not math.isfinite(number) or number < 0:
+            raise SchemaError(f"Test usage value for {key!r} must be finite and non-negative")
+        usage[key] = number
+    return usage
+
+
 def _execute_test(
     test_fn: Callable[..., Any],
     sample: Sample,
@@ -204,8 +226,10 @@ def _execute_test(
     trace_path: Path | None,
 ) -> _Outcome:
     started = time.perf_counter()
+    latency_ms: float | None = None
     try:
         result = test_fn(_SampleView(sample), target)
+        latency_ms = (time.perf_counter() - started) * 1000.0
         if inspect.isawaitable(result):
             raise SchemaError("Async tests are not supported by the local runners")
         if not isinstance(result, dict):
@@ -217,15 +241,17 @@ def _execute_test(
             if trace_path is None:
                 raise SchemaError("Test returned a trace but no trace sink is configured")
             trace_ref = _write_trace_jsonl(trace_path, trace_payload)
-        latency_ms = (time.perf_counter() - started) * 1000.0
+        usage = _consume_reserved_usage(prediction)
         return _Outcome(
             status="ok",
             prediction=prediction,
             trace_ref=trace_ref,
+            usage=usage,
             latency_ms=latency_ms,
         )
     except Exception as exc:  # noqa: BLE001 - per-sample degradation is the contract
-        latency_ms = (time.perf_counter() - started) * 1000.0
+        if latency_ms is None:
+            latency_ms = (time.perf_counter() - started) * 1000.0
         return _Outcome(
             status="failed",
             latency_ms=latency_ms,

@@ -57,6 +57,7 @@ RAG_REFERENCE = {
     "contexts": RAG_CONTEXTS,
     "citations": RAG_CITATIONS,
 }
+RAG_USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
 
 class RagTarget:
@@ -66,11 +67,12 @@ class RagTarget:
     def run(self, request: RagQaInput) -> dict[str, Any]:
         self.calls += 1
         if request.mode == "generation_only":
-            return {"answer": RAG_ANSWER}
+            return {"answer": RAG_ANSWER, "usage": dict(RAG_USAGE)}
         return {
             "answer": RAG_ANSWER,
             "contexts": list(RAG_CONTEXTS),
             "citations": list(RAG_CITATIONS),
+            "usage": dict(RAG_USAGE),
         }
 
 
@@ -161,7 +163,7 @@ def test_rag_qa_three_modes_eval_run_and_manifest(tmp_path: Path) -> None:
         "generation_only": "rag_qa_generation_eval",
         "e2e": "rag_qa_e2e_eval",
     }
-    expected_metric_ids = {
+    quality_metric_ids = {
         "retrieval_only": {"context_recall_at_k", "citation_precision"},
         "generation_only": {"answer_correctness", "faithfulness"},
         "e2e": {
@@ -170,6 +172,10 @@ def test_rag_qa_three_modes_eval_run_and_manifest(tmp_path: Path) -> None:
             "faithfulness",
             "citation_precision",
         },
+    }
+    expected_metric_ids = {
+        mode: ids | {"latency_ms", "token_usage"}
+        for mode, ids in quality_metric_ids.items()
     }
 
     with pytest.raises(ValueError):
@@ -236,7 +242,24 @@ def test_rag_qa_three_modes_eval_run_and_manifest(tmp_path: Path) -> None:
         metric_ids = {item.metric_ref.artifact_id for item in result.metric_results}
         assert metric_ids == expected_metric_ids[mode]
         assert all(item.status == "ok" for item in result.metric_results)
-        assert all(item.score == pytest.approx(1.0) for item in result.metric_results)
+        scores = {
+            item.metric_ref.artifact_id: item.score
+            for item in result.metric_results
+        }
+        assert all(
+            scores[metric_id] == pytest.approx(1.0)
+            for metric_id in quality_metric_ids[mode]
+        )
+        assert scores["latency_ms"] == pytest.approx(
+            result.executions[0].latency_ms
+        )
+        assert scores["token_usage"] == pytest.approx(15.0)
+        assert "usage" not in prediction
+        assert result.executions[0].usage == pytest.approx(RAG_USAGE)
+        assert result.evaluations[0].usage == pytest.approx(RAG_USAGE)
+        assert result.evaluations[0].latency_ms == pytest.approx(
+            result.executions[0].latency_ms
+        )
         assert target.calls == 1
 
 
@@ -307,7 +330,12 @@ def test_rag_qa_re_eval_upgrades_judge_without_test_inference(tmp_path: Path) ->
         "prompt_digest",
         "temperature",
     }
-    assert [item.score for item in source.metric_results] == [0.2, 0.2]
+    source_quality = [
+        item.score
+        for item in source.metric_results
+        if item.metric_ref.artifact_id.startswith(("answer_correctness", "faithfulness"))
+    ]
+    assert source_quality == [0.2, 0.2]
     source_dir = ledger.run_dir(source.run_id)
     source_snapshot = {
         path.name: path.read_bytes()
@@ -326,7 +354,18 @@ def test_rag_qa_re_eval_upgrades_judge_without_test_inference(tmp_path: Path) ->
     assert target.calls == calls_before
     assert upgraded.run_id != source.run_id
     assert upgraded.reeval_of == source.run_id
-    assert [item.score for item in upgraded.metric_results] == [0.8, 0.8]
+    assert ledger.load_report(source.run_id, strict_lock=True).run_id == source.run_id
+    assert ledger.load_report(upgraded.run_id, strict_lock=True).run_id == upgraded.run_id
+    assert all(
+        item.usage == source.executions[0].usage
+        for item in upgraded.evaluations
+    )
+    upgraded_quality = [
+        item.score
+        for item in upgraded.metric_results
+        if item.metric_ref.artifact_id.startswith(("answer_correctness", "faithfulness"))
+    ]
+    assert upgraded_quality == [0.8, 0.8]
     assert all(item.metric_ref.version == "2.0.0" for item in upgraded.metric_results)
     assert upgraded.manifest.evaluators == [evaluator_v2.__evalkit_ref__]
     assert upgraded.manifest.metrics == [item.metric_ref for item in upgraded.metric_results]
@@ -335,7 +374,11 @@ def test_rag_qa_re_eval_upgrades_judge_without_test_inference(tmp_path: Path) ->
         "prompt_digest",
         "temperature",
     }
-    assert [item.score for item in ledger.load_metric_results(source.run_id)] == [0.2, 0.2]
+    assert [
+        item.score
+        for item in ledger.load_metric_results(source.run_id)
+        if item.metric_ref.artifact_id.startswith(("answer_correctness", "faithfulness"))
+    ] == [0.2, 0.2]
     unchanged = {
         path.name: path.read_bytes()
         for path in source_dir.iterdir()

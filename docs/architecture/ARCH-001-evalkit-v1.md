@@ -21,11 +21,13 @@ evalkit/
 ├── pyproject.toml
 ├── core/                         # 【纯净内核：禁止出现任何领域词】
 │   ├── contracts.py              # Pydantic v2 核心数据流与 Manifest 契约
+│   ├── benchmark.py              # YAML/JSON 声明式 Benchmark 加载、锁定校验与执行
 │   ├── decorators.py             # @dataset, @test, @evaluator, @metric, @aggregator
 │   ├── registry.py               # 统一注册表 + EntryPoints 插件自动发现 + 冲突检测
 │   ├── hashing.py                # Canonical JSON + 源码/文件 SHA256（大文件分片）
 │   ├── runner.py                 # Runner 协议 + LocalRunner / MultiprocessingRunner
 │   ├── ledger.py                 # Manifest 持久化、ExecutionRecord 缓存、re_eval 重评分、统计对比
+│   ├── report.py                 # MetricResult → [Aggregator] → Report 聚合与持久化
 │   └── errors.py                 # SchemaError, DigestMismatchError, RegistryConflictError
 ├── runtime_slurm/                # 【独立算力扩展包】SlurmRunner（sbatch/squeue/scancel/Job Array）
 ├── plugins/                      # 【V1 官方领域插件，后续新项目按同规范新增】
@@ -94,6 +96,8 @@ class EvaluationRecord(BaseModel):
     reference: dict[str, Any] | None = None
     prediction: dict[str, Any]
     status: Status
+    usage: dict[str, float] = Field(default_factory=dict)  # 从 ExecutionRecord 透传
+    latency_ms: float | None = None                        # 从 ExecutionRecord 透传
 
 class MetricSpec(BaseModel):
     metric_id: str
@@ -109,6 +113,25 @@ class MetricResult(BaseModel):
     status: Literal["ok", "skipped", "error"]
     score: float | None = None
     details: dict[str, Any] = Field(default_factory=dict)
+
+class MetricReport(BaseModel):
+    metric_ref: ArtifactRef
+    aggregation: Literal["mean", "micro_f1", "macro_f1", "weighted_mean"]
+    direction: Direction
+    value: float | None = None
+    status: Literal["ok", "skipped", "error"]
+    sample_count: int = 0
+    ok_count: int = 0
+    skipped_count: int = 0
+    error_count: int = 0
+    aggregator_ref: ArtifactRef | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+class Report(BaseModel):
+    schema_version: str = "1.0.0"
+    run_id: str
+    benchmark_id: str
+    metrics: list[MetricReport] = Field(default_factory=list)
 
 class RunManifest(BaseModel):
     run_id: str
@@ -131,6 +154,8 @@ class RunManifest(BaseModel):
 - 哈希强校验：归档模式下加载任何 `ArtifactRef` 强制重算 sha256，不匹配立即抛 `DigestMismatchError`。
 - 脏样本隔离：`ExecutionRecord.status` 为 `failed` 或 `timeout` 时，Evaluator 默认返回 `MetricResult(status="skipped", score=None)`，不混入有效样本均值，防止污染统计显著性检验。
 - 可追溯边界：`RunManifest` 承诺审计可追溯与依赖锁定；对于闭源 API 漂移与 GPU 算子非确定性，通过多 seed 统计区间管理，不承诺比特级复现。
+- 执行元数据：Test 返回的保留键 `usage`（`dict[str, float]`）从 prediction 弹出并写入 `ExecutionRecord.usage`；Runner 记录 `latency_ms`，并在 `EvaluationRecord` 中透传，供领域指标读取。
+- 统计区间：多 seed 对比在 `mean`/`std` 之上附加 95% 置信区间 `ci95_low`/`ci95_high`；多 run 使用 seed 均值与 t 分布临界值，单 run 使用样本分数，样本数不足 2 时为 `null`。
 
 ## 4. 交互接口：装饰器与声明式双轨制
 
@@ -172,14 +197,53 @@ if __name__ == "__main__":
     # res_v2 = re_eval(run_id=res.run_id, evaluator=eval_rag_v2)
 ```
 
+### 4.1 YAML/JSON 声明式 Benchmark
+
+声明式 Benchmark 使用同一 `ComponentRegistry` 解析组件，但文件中的每个组件引用都必须是显式锁定 `ArtifactRef`（`artifact_id` + 精确 SemVer + `digest`）。`strict_lock` 固定为 `true`，禁止任何隐式 `latest` 回退：
+
+```yaml
+schema_version: "1.0.0"
+benchmark_id: my_benchmark
+dataset:
+  artifact_id: my_dataset
+  version: 1.0.0
+  digest: sha256:...
+test:
+  artifact_id: my_test
+  version: 1.0.0
+  digest: sha256:...
+evaluators:
+  - {artifact_id: my_eval, version: 1.0.0, digest: sha256:...}
+metrics:
+  - {artifact_id: my_metric, version: 1.0.0, digest: sha256:...}
+aggregator: {artifact_id: my_agg, version: 1.0.0, digest: sha256:...}
+seeds: [42, 2026]
+judge_config:
+  model_revision: judge-r1
+  prompt_digest: sha256:...
+  temperature: 0.0
+```
+
+- `load_benchmark` 接受 `.yaml`/`.yml`/`.json` 或映射；未知字段直接被 schema 拒绝。
+- `run_benchmark` 通过 Registry 以 strict lock 解析 refs 并调用 `eval_run`；`metrics` 非空时必须与 evaluator metadata 中声明的 metric refs 完全一致，否则抛 `SchemaError`。
+- CLI：`evalkit run --benchmark bench.yaml --script my_experiment.py`（`--script` 提供 dataset/target 或覆盖组件）。
+
+### 4.2 Aggregator 与 Report
+
+- `@aggregator` 组件保持直接可调用；在 `eval_run`/`re_eval` 中通过 `aggregator=...` 或按 metric 映射的 `aggregators={metric_id: ...}` 传入。
+- aggregator 接收通过 `missing_policy` 归一化后的有效 `score` 浮点列表，返回标量或 `{"score": ..., "details": ...}`。
+- 未指定自定义 aggregator 时，按 `MetricSpec.aggregation` 聚合：`mean` 为算术均值；`weighted_mean` 消费每个 `MetricResult.details["weight"]`（缺省回退 mean）；`micro_f1` 汇总 `details` 的 `tp`/`fp`/`fn` 后计算 `2tp/(2tp+fp+fn)`；`macro_f1` 为有效样本分数均值。
+- `missing_policy`：`skip` 忽略 skipped/error；`zero` 将非 ok 结果按 0 分计入；`nan` 在存在缺失时输出 `value=null`/`status="skipped"`（canonical JSON 禁止 NaN 落盘）；`error` 输出 `value=null`/`status="error"`。
+- `Report` 以 `report.json` 持久化并进入 ledger integrity；`re_eval` 重新生成新 run 的 Report，不修改源 run。
+
 ## 5. V1 领域插件与关键通用能力
 
 ### 5.1 V1 首批官方插件
 
 - rag_qa：
   - 支持 `retrieval_only` / `generation_only` / `e2e` 三种模式。
-  - 必填输出契约：`answer: str`（`e2e/retrieval_only` 附加 `contexts: list[str]`、`citations: list[str]`）。
-  - 核心指标：context_recall@k、faithfulness、answer_correctness、citation_precision、延迟与 token 消耗。
+  - 必填输出契约：`answer: str`（`e2e/retrieval_only` 附加 `contexts: list[str]`、`citations: list[str]`）；可选 `usage: dict[str, float]` 通过保留键透传到 `ExecutionRecord.usage`。
+  - 核心指标：context_recall@k、faithfulness、answer_correctness、citation_precision、`latency_ms`、`token_usage`（后两者 `direction="minimize"`，无数据时 skipped）。
 - ie：
   - 支持 NER、关系抽取、属性抽取与嵌套 JSON 结构化抽取。
   - 必填输出契约：`entities: list[dict]`、`relations: list[dict]`、`structured_data: dict`。
@@ -189,6 +253,7 @@ if __name__ == "__main__":
 
 - 幂等断点续跑：以 `(run_id, sample_id, test_digest)` 为幂等键，任务中断后重跑自动跳过已完成样本。
 - 免推理重评分（`re_eval`）：复用已落盘的 `ExecutionRecord` 集合，直接挂载新版本 Evaluator / Metric 生成新结果与对比报告。
+- 多 seed 统计区间：`ComparisonResult` / `MetricComparison` 在 `mean`、`std`、`ok_count`、`skipped_count` 之外提供 `ci95_low`/`ci95_high`；t 分布 1..30 自由度使用精确查表，>30 使用 Cornish-Fisher 一阶近似。
 - Slurm 集群适配（runtime_slurm）：封装 `sbatch` / `squeue` / `scancel` 与 Job Array 状态机，业务插件不直接依赖 Slurm API。
 
 ## 6. Coding Agent 分阶段开发顺序与验收门禁
@@ -210,6 +275,13 @@ if __name__ == "__main__":
 6. `ArtifactRef.digest` 被篡改时强制报错（Fail-Closed）。
 7. 相同组件版本在 Local 与 Slurm Runtime 下生成一致的组件指纹。
 8. AST 静态扫描确认 `core` 无任何 rag_qa、ie、plugins、slurm 业务依赖。
+
+### V1 契约补全（TASK-008）
+
+- 声明式 Benchmark（YAML/JSON）锁定校验与执行、CLI `--benchmark`。
+- `MetricResult` → `@aggregator` → `Report` 聚合与 `report.json` 持久化。
+- 多 seed 95% 统计区间。
+- RAG `latency_ms` / `token_usage` 指标与 `usage` 透传。
 
 ## 7. 长期演进路线
 

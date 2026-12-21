@@ -23,6 +23,7 @@ from .contracts import (
     EvaluationRecord,
     ExecutionRecord,
     MetricResult,
+    Report,
     RunManifest,
     Sample,
 )
@@ -35,6 +36,7 @@ from .errors import (
 )
 from .hashing import canonical_json, sha256_bytes, sha256_callable, sha256_file, sha256_obj
 from .registry import ComponentRecord, ComponentRegistry, default_registry
+from .report import build_report
 from .runner import (
     LocalRunner,
     MultiprocessingRunner,
@@ -51,6 +53,7 @@ _RUN_FILES = (
     "executions.jsonl",
     "evaluations.jsonl",
     "metrics.jsonl",
+    "report.json",
 )
 
 
@@ -88,6 +91,14 @@ class _RecordView(Mapping[str, Any]):
     def status(self) -> str:
         return self._record.status
 
+    @property
+    def usage(self) -> dict[str, float]:
+        return self._record.usage
+
+    @property
+    def latency_ms(self) -> float | None:
+        return self._record.latency_ms
+
     def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return self._record.model_dump(*args, **kwargs)
 
@@ -100,6 +111,8 @@ class _RecordView(Mapping[str, Any]):
             "reference",
             "prediction",
             "status",
+            "usage",
+            "latency_ms",
         ):
             return getattr(self, key)
         raise KeyError(key)
@@ -114,11 +127,13 @@ class _RecordView(Mapping[str, Any]):
                 "reference",
                 "prediction",
                 "status",
+                "usage",
+                "latency_ms",
             )
         )
 
     def __len__(self) -> int:
-        return 7
+        return 9
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -210,6 +225,8 @@ class MetricComparison(Mapping[str, Any]):
         error_count: int,
         per_run: dict[str, dict[str, Any]],
         run_count: int,
+        ci95_low: float | None = None,
+        ci95_high: float | None = None,
     ) -> None:
         self.metric_id = metric_id
         self.version = version
@@ -220,6 +237,8 @@ class MetricComparison(Mapping[str, Any]):
         self.error_count = error_count
         self.per_run = per_run
         self.run_count = run_count
+        self.ci95_low = ci95_low
+        self.ci95_high = ci95_high
         self._fields = (
             "metric_id",
             "version",
@@ -230,6 +249,8 @@ class MetricComparison(Mapping[str, Any]):
             "error_count",
             "per_run",
             "run_count",
+            "ci95_low",
+            "ci95_high",
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -243,6 +264,8 @@ class MetricComparison(Mapping[str, Any]):
             "error_count": self.error_count,
             "per_run": self.per_run,
             "run_count": self.run_count,
+            "ci95_low": self.ci95_low,
+            "ci95_high": self.ci95_high,
         }
 
     def __getitem__(self, key: str) -> Any:
@@ -290,6 +313,18 @@ class ComparisonResult(Mapping[str, Any]):
     def error_count(self) -> int:
         return sum(item.error_count for item in self.metrics.values())
 
+    @property
+    def ci95_low(self) -> float | None:
+        if len(self.metrics) == 1:
+            return next(iter(self.metrics.values())).ci95_low
+        return None
+
+    @property
+    def ci95_high(self) -> float | None:
+        if len(self.metrics) == 1:
+            return next(iter(self.metrics.values())).ci95_high
+        return None
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "run_ids": list(self.run_ids),
@@ -299,6 +334,8 @@ class ComparisonResult(Mapping[str, Any]):
             "ok_count": self.ok_count,
             "skipped_count": self.skipped_count,
             "error_count": self.error_count,
+            "ci95_low": self.ci95_low,
+            "ci95_high": self.ci95_high,
         }
 
     def __getitem__(self, key: str) -> Any:
@@ -310,6 +347,8 @@ class ComparisonResult(Mapping[str, Any]):
             "ok_count",
             "skipped_count",
             "error_count",
+            "ci95_low",
+            "ci95_high",
         ):
             return getattr(self, key)
         if key in self.metrics:
@@ -327,11 +366,21 @@ class ComparisonResult(Mapping[str, Any]):
 
     def __iter__(self):
         return iter(
-            ("run_ids", "metrics", "mean", "std", "ok_count", "skipped_count", "error_count")
+            (
+                "run_ids",
+                "metrics",
+                "mean",
+                "std",
+                "ok_count",
+                "skipped_count",
+                "error_count",
+                "ci95_low",
+                "ci95_high",
+            )
         )
 
     def __len__(self) -> int:
-        return 7
+        return 9
 
 
 def _population_std(values: Sequence[float]) -> float:
@@ -340,6 +389,59 @@ def _population_std(values: Sequence[float]) -> float:
     mean = math.fsum(values) / len(values)
     variance = math.fsum((value - mean) ** 2 for value in values) / len(values)
     return math.sqrt(variance)
+
+
+_T95_TABLE: tuple[float, ...] = (
+    12.706204736,
+    4.302652730,
+    3.182446305,
+    2.776445105,
+    2.570581836,
+    2.446911851,
+    2.364624251,
+    2.306004135,
+    2.262157163,
+    2.228138852,
+    2.200985160,
+    2.178812830,
+    2.160368656,
+    2.144786688,
+    2.131449546,
+    2.119905299,
+    2.109815578,
+    2.100922040,
+    2.093024054,
+    2.085963447,
+    2.079613845,
+    2.073873068,
+    2.068657610,
+    2.063898562,
+    2.059538553,
+    2.055529439,
+    2.051830516,
+    2.048407142,
+    2.045229642,
+    2.042272456,
+)
+
+
+def _t_critical_95(df: int) -> float:
+    if df < 1:
+        raise SchemaError("degrees of freedom must be positive")
+    if df <= len(_T95_TABLE):
+        return _T95_TABLE[df - 1]
+    # First-order Cornish-Fisher expansion for t_{0.975, df}.
+    return 1.959963985 + 2.3718 / df
+
+
+def _ci95(values: Sequence[float], mean: float | None) -> tuple[float | None, float | None]:
+    if mean is None or len(values) < 2:
+        return None, None
+    count = len(values)
+    variance = math.fsum((value - mean) ** 2 for value in values) / (count - 1)
+    sample_std = math.sqrt(variance)
+    margin = _t_critical_95(count - 1) * sample_std / math.sqrt(count)
+    return mean - margin, mean + margin
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -407,13 +509,17 @@ def _build_comparison(
         if len(run_ids) > 1:
             mean = _mean(seed_means) if seed_means else None
             std = _population_std(seed_means)
+            interval_values = seed_means
         elif seed_means:
             mean = seed_means[0]
             scores = per_run[run_ids[0]]["scores"]
             std = _population_std(scores)
+            interval_values = scores
         else:
             mean = None
             std = 0.0
+            interval_values = []
+        ci95_low, ci95_high = _ci95(interval_values, mean)
         key = (
             metric_id
             if len(versions_by_id.get(metric_id, ())) == 1
@@ -429,6 +535,8 @@ def _build_comparison(
             error_count=total_error,
             per_run=per_run,
             run_count=len(run_ids),
+            ci95_low=ci95_low,
+            ci95_high=ci95_high,
         )
     return ComparisonResult(run_ids, metric_comparisons)
 
@@ -715,6 +823,45 @@ class ExperimentLedger:
         _atomic_write_text(directory / "metrics.jsonl", _json_lines(results))
         self._refresh_integrity(run_id)
 
+    def report_path(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "report.json"
+
+    def save_report(self, run_id: str, report: Report) -> Report:
+        self._validate_run_id(run_id)
+        if not isinstance(report, Report) or report.run_id != run_id:
+            raise SchemaError("save_report expects a Report with matching run_id")
+        directory = self.run_dir(run_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(
+            directory / "report.json",
+            canonical_json(report.model_dump(mode="json")),
+        )
+        self._refresh_integrity(run_id)
+        return report
+
+    def load_report(
+        self,
+        run_id: str,
+        *,
+        strict_lock: bool = False,
+    ) -> Report:
+        if strict_lock:
+            self._verify_integrity(run_id)
+        path = self.report_path(run_id)
+        if not path.is_file():
+            raise ArtifactNotFoundError(f"Report not found for run: {run_id!r}")
+        try:
+            report = Report.model_validate_json(path.read_text(encoding="utf-8"))
+        except ValidationError as exc:
+            raise SchemaError(
+                f"Invalid persisted report for run {run_id!r}: {exc}"
+            ) from exc
+        if report.run_id != run_id:
+            raise SchemaError(
+                f"Persisted report run_id {report.run_id!r} does not match {run_id!r}"
+            )
+        return report
+
     def verify_run(
         self,
         run_id: str,
@@ -766,6 +913,18 @@ class ExperimentLedger:
                         expected=None,
                         actual=result.metric_ref.digest,
                     )
+            if self.report_path(run_id).is_file():
+                report = self.load_report(run_id, strict_lock=strict_lock)
+                for metric in report.metrics:
+                    if manifest.metrics and not any(
+                        _same_ref(metric.metric_ref, ref) for ref in manifest.metrics
+                    ):
+                        raise DigestMismatchError(
+                            f"Report metric_ref for {metric.metric_ref.artifact_id!r} "
+                            "does not match any locked manifest metric",
+                            expected=None,
+                            actual=metric.metric_ref.digest,
+                        )
             self._verify_registered_refs(manifest, registry)
         return manifest, executions, evaluations, metric_results
 
@@ -830,6 +989,8 @@ class ExperimentLedger:
         strict_lock: bool = False,
         registry: ComponentRegistry | None = None,
         new_run_id: str | None = None,
+        aggregator: Any = None,
+        aggregators: Any = None,
     ) -> EvalRunResult:
         return re_eval(
             run_id,
@@ -839,6 +1000,8 @@ class ExperimentLedger:
             ledger=self,
             registry=registry,
             new_run_id=new_run_id,
+            aggregator=aggregator,
+            aggregators=aggregators,
         )
 
 
@@ -923,6 +1086,8 @@ def _parse_metric_item(
     sample_id: str,
 ) -> MetricResult:
     if isinstance(item, MetricResult):
+        if item.score is not None and not math.isfinite(float(item.score)):
+            raise SchemaError("Metric score must be finite")
         return MetricResult(
             metric_ref=item.metric_ref,
             sample_id=sample_id,
@@ -943,6 +1108,8 @@ def _parse_metric_item(
             if isinstance(score_value, bool) or not isinstance(score_value, (int, float)):
                 raise SchemaError("Metric score must be numeric or None")
             score = float(score_value)
+            if not math.isfinite(score):
+                raise SchemaError("Metric score must be finite")
         if status != "ok":
             score = None
         details = item.get("details") or {}
@@ -957,6 +1124,8 @@ def _parse_metric_item(
         )
     if isinstance(item, (int, float)) and not isinstance(item, bool):
         ref = _metric_ref_for_item({}, positional, metric_refs)
+        if not math.isfinite(float(item)):
+            raise SchemaError("Metric score must be finite")
         return MetricResult(
             metric_ref=ref,
             sample_id=sample_id,
@@ -1101,6 +1270,7 @@ class EvalRunResult:
     run_ids: tuple[str, ...] = ()
     runs: tuple["EvalRunResult", ...] = ()
     comparison: ComparisonResult | None = None
+    report: Report | None = None
 
     def __post_init__(self) -> None:
         if not self.run_ids:
@@ -1112,6 +1282,8 @@ class EvalRunResult:
         else:
             payload = self.ledger.compare([self.run_id]).as_dict()
         payload["run_id"] = self.run_id
+        if self.report is not None:
+            payload["report"] = self.report.model_dump(mode="json")
         return payload
 
 
@@ -1138,6 +1310,8 @@ def _build_evaluations(
                     reference=source.reference,
                     prediction=execution.prediction,
                     status=execution.status,
+                    usage=dict(execution.usage),
+                    latency_ms=execution.latency_ms,
                 )
             )
             continue
@@ -1155,6 +1329,8 @@ def _build_evaluations(
                 reference=sample.reference,
                 prediction=execution.prediction,
                 status=execution.status,
+                usage=dict(execution.usage),
+                latency_ms=execution.latency_ms,
             )
         )
     return evaluations
@@ -1178,6 +1354,8 @@ def _run_one_seed(
     timeout_s: float | None,
     judge_config: dict[str, Any] | None,
     registry: ComponentRegistry | None,
+    aggregator: Any,
+    aggregators: Any,
 ) -> EvalRunResult:
     manifest = RunManifest(
         run_id=run_id,
@@ -1218,6 +1396,15 @@ def _run_one_seed(
     )
     ledger.save_evaluations(manifest.run_id, evaluations)
     ledger.save_metric_results(manifest.run_id, metric_results)
+    report = build_report(
+        manifest,
+        metric_results,
+        registry=registry,
+        aggregator=aggregator,
+        aggregators=aggregators,
+        strict_lock=strict_lock,
+    )
+    ledger.save_report(manifest.run_id, report)
     return EvalRunResult(
         run_id=manifest.run_id,
         manifest=manifest,
@@ -1225,6 +1412,7 @@ def _run_one_seed(
         evaluations=evaluations,
         metric_results=metric_results,
         ledger=ledger,
+        report=report,
     )
 
 
@@ -1261,6 +1449,8 @@ def eval_run(
     trace_dir: str | Path | None = None,
     judge_config: dict[str, Any] | None = None,
     target_fingerprint: str | None = None,
+    aggregator: Any = None,
+    aggregators: Any = None,
 ) -> EvalRunResult:
     if seed is not None and seeds is not None:
         raise SchemaError("Provide either seed or seeds, not both")
@@ -1272,6 +1462,8 @@ def eval_run(
             raise SchemaError("seeds must not be empty")
     if any(isinstance(value, bool) or not isinstance(value, int) for value in seed_values):
         raise SchemaError("seed values must be integers")
+    if len(set(seed_values)) != len(seed_values):
+        raise SchemaError("seeds must not contain duplicates")
     if not isinstance(benchmark_id, str) or not benchmark_id:
         raise SchemaError("benchmark_id must be a non-empty string")
     active_ledger = ledger if ledger is not None else ExperimentLedger()
@@ -1352,6 +1544,8 @@ def eval_run(
             timeout_s=timeout_s,
             judge_config=judge_config,
             registry=registry,
+            aggregator=aggregator,
+            aggregators=aggregators,
         )
         results.append(result)
     if len(results) == 1:
@@ -1368,6 +1562,7 @@ def eval_run(
         run_ids=tuple(result.run_id for result in results),
         runs=tuple(results),
         comparison=comparison,
+        report=primary.report,
     )
 
 
@@ -1380,6 +1575,8 @@ def re_eval(
     ledger: ExperimentLedger | None = None,
     registry: ComponentRegistry | None = None,
     new_run_id: str | None = None,
+    aggregator: Any = None,
+    aggregators: Any = None,
 ) -> EvalRunResult:
     active_ledger = ledger if ledger is not None else ExperimentLedger()
     source_manifest, source_executions, source_evaluations, _ = active_ledger.verify_run(
@@ -1443,6 +1640,15 @@ def re_eval(
         evaluator_records=evaluator_records,
     )
     active_ledger.save_metric_results(new_manifest.run_id, metric_results)
+    report = build_report(
+        new_manifest,
+        metric_results,
+        registry=registry,
+        aggregator=aggregator,
+        aggregators=aggregators,
+        strict_lock=strict_lock,
+    )
+    active_ledger.save_report(new_manifest.run_id, report)
     return EvalRunResult(
         run_id=new_manifest.run_id,
         manifest=new_manifest,
@@ -1451,6 +1657,7 @@ def re_eval(
         metric_results=metric_results,
         ledger=active_ledger,
         reeval_of=source_manifest.run_id,
+        report=report,
     )
 
 

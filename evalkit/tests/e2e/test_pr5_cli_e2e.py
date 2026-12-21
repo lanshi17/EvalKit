@@ -80,11 +80,15 @@ class Target:
             with Path(MARKER).open("a", encoding="utf-8") as handle:
                 handle.write("call\\n")
         if request.mode == "generation_only":
-            return {"answer": "Paris"}
+            return {
+                "answer": "Paris",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
         return {
             "answer": "Paris",
             "contexts": list(CONTEXTS),
             "citations": ["ctx-1"],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         }
 
 
@@ -201,10 +205,20 @@ def test_cli_run_rag_qa_and_ie_generate_verifiable_manifests(
         item["status"] == "ok"
         for item in rag_payload["metric_results"]
     )
-    assert all(
-        item["score"] == pytest.approx(1.0)
+    rag_scores = {
+        item["metric_ref"]["artifact_id"]: item["score"]
         for item in rag_payload["metric_results"]
-    )
+    }
+    for metric_id in (
+        "context_recall_at_k",
+        "answer_correctness",
+        "faithfulness",
+        "citation_precision",
+    ):
+        assert rag_scores[metric_id] == pytest.approx(1.0)
+    assert rag_scores["token_usage"] == pytest.approx(15.0)
+    assert rag_scores["latency_ms"] > 0
+    assert rag_payload["report"]["run_id"] == "cli-rag"
 
     ie = _run_cli(
         [
@@ -324,7 +338,17 @@ def test_cli_re_eval_does_not_reexecute_test(tmp_path: Path) -> None:
     assert len(ledger.load_executions("cli-reeval-target")) == 1
     source_metrics = ledger.load_metric_results("cli-reeval-source")
     assert source_metrics
-    assert all(item.score == pytest.approx(1.0) for item in source_metrics)
+    assert all(
+        item.score == pytest.approx(1.0)
+        for item in source_metrics
+        if item.metric_ref.artifact_id
+        in {
+            "context_recall_at_k",
+            "answer_correctness",
+            "faithfulness",
+            "citation_precision",
+        }
+    )
     assert [
         item.score
         for item in ledger.load_metric_results("cli-reeval-target")

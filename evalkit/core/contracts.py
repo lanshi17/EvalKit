@@ -76,6 +76,8 @@ class EvaluationRecord(_StrictModel):
     reference: dict[str, Any] | None = None
     prediction: dict[str, Any]
     status: Status
+    usage: dict[str, float] = Field(default_factory=dict)
+    latency_ms: float | None = None
 
 
 class MetricSpec(_FrozenStrictModel):
@@ -93,6 +95,27 @@ class MetricResult(_StrictModel):
     status: Literal["ok", "skipped", "error"]
     score: float | None = None
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+class MetricReport(_StrictModel):
+    metric_ref: ArtifactRef
+    aggregation: Aggregation
+    direction: Direction
+    value: float | None = None
+    status: Literal["ok", "skipped", "error"]
+    sample_count: int = 0
+    ok_count: int = 0
+    skipped_count: int = 0
+    error_count: int = 0
+    aggregator_ref: ArtifactRef | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class Report(_StrictModel):
+    schema_version: str = SCHEMA_VERSION
+    run_id: str
+    benchmark_id: str
+    metrics: list[MetricReport] = Field(default_factory=list)
 
 
 class RunManifest(_FrozenStrictModel):
@@ -117,9 +140,11 @@ __all__ = [
     "Direction",
     "EvaluationRecord",
     "ExecutionRecord",
+    "MetricReport",
     "MetricResult",
     "MetricSpec",
     "MissingPolicy",
+    "Report",
     "RunManifest",
     "SCHEMA_VERSION",
     "Sample",

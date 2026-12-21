@@ -1,15 +1,32 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "evalkit"
-version = "1.0.0"
-description = "Reusable AI evaluation framework core (EvalKit V1)"
+name = "evalkit-core"
+version = "1.0.1"
+description = "Reproducible, plugin-based AI evaluation framework with fail-closed contracts and experiment ledgers (EvalKit V1)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "EvalKit Contributors" }]
+keywords = ["evaluation", "llm", "rag", "information-extraction", "reproducibility"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+]
 requires-python = ">=3.11"
 dependencies = [
   "pydantic>=2.7,<3",
+  "PyYAML>=6",
 ]
+
+[project.urls]
+Homepage = "https://github.com/lanshi17/EvalKit"
+Repository = "https://github.com/lanshi17/EvalKit"
+Issues = "https://github.com/lanshi17/EvalKit/issues"
 
 [project.optional-dependencies]
 dev = [

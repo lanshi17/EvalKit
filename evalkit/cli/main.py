@@ -20,7 +20,9 @@ from evalkit.core import (
     LocalRunner,
     MultiprocessingRunner,
     eval_run,
+    load_benchmark,
     re_eval,
+    run_benchmark,
 )
 from evalkit.core.errors import EvalKitError
 from evalkit.runtime_slurm import SlurmConfig, SlurmRunner
@@ -49,7 +51,7 @@ def _emit_error(message: str, *, error_type: str = "CliError") -> None:
     )
 
 
-def _parse_int_list(args: argparse.Namespace) -> list[int]:
+def _explicit_seeds(args: argparse.Namespace) -> list[int] | None:
     tokens: list[str] = []
     raw_seeds = getattr(args, "seeds", None) or []
     if isinstance(raw_seeds, str):
@@ -61,7 +63,7 @@ def _parse_int_list(args: argparse.Namespace) -> list[int]:
     if getattr(args, "seed", None) is not None:
         tokens.append(str(args.seed))
     if not tokens:
-        tokens = ["42"]
+        return None
     seeds: list[int] = []
     for token in tokens:
         try:
@@ -69,6 +71,11 @@ def _parse_int_list(args: argparse.Namespace) -> list[int]:
         except ValueError as exc:
             raise CliError(f"Invalid seed value: {token!r}") from exc
     return seeds
+
+
+def _parse_int_list(args: argparse.Namespace) -> list[int]:
+    explicit = _explicit_seeds(args)
+    return explicit if explicit is not None else [42]
 
 
 def _parse_json_object(raw: str | None, label: str) -> dict[str, Any] | None:
@@ -264,6 +271,21 @@ def _target_from_namespace(namespace: Mapping[str, Any]) -> Any:
     return None
 
 
+def _select_aggregator(
+    args: argparse.Namespace,
+    registry: ComponentRegistry,
+) -> ComponentRecord | None:
+    name = getattr(args, "aggregator", None)
+    if name is None:
+        return None
+    return _resolve_named_record(
+        registry,
+        name,
+        "aggregator",
+        getattr(args, "aggregator_version", None),
+    )
+
+
 def _slurm_config_from_args(args: argparse.Namespace) -> SlurmConfig:
     raw_config = getattr(args, "slurm_config", None)
     if raw_config is not None:
@@ -331,7 +353,6 @@ def _domain_mode(mode_value: str) -> str | None:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    seeds = _parse_int_list(args)
     output_dir = Path(args.output_dir)
     ledger = ExperimentLedger(output_dir)
     domain_mode = _domain_mode(args.mode)
@@ -342,48 +363,73 @@ def _cmd_run(args: argparse.Namespace) -> int:
         registry, namespace, script_components = _build_registry(
             script=args.script,
         )
-        dataset_record = _select_record(
-            registry,
-            "dataset",
-            name=args.dataset,
-            version=args.dataset_version,
-            script_components=script_components,
-        )
-        test_record = _select_record(
-            registry,
-            "test",
-            name=args.test,
-            version=args.test_version,
-            plugin=args.plugin,
-            script_components=script_components,
-        )
-        evaluator_record = _select_record(
-            registry,
-            "evaluator",
-            name=args.evaluator,
-            version=args.evaluator_version,
-            plugin=args.plugin,
-            mode=domain_mode,
-            script_components=script_components,
-        )
         runner, slurm_info = _build_runner(args)
         judge_config = _parse_json_object(args.judge_config, "judge-config")
         target = _target_from_namespace(namespace)
-        result = eval_run(
-            dataset=dataset_record.ref,
-            test=test_record.ref,
-            evaluator=evaluator_record.ref,
-            target=target,
-            seeds=seeds,
-            benchmark_id=args.benchmark_id,
-            runner=runner,
-            ledger=ledger,
-            registry=registry,
-            strict_lock=args.strict_lock,
-            run_id=args.run_id,
-            judge_config=judge_config,
-            target_fingerprint=args.target_fingerprint,
+        aggregator_record = _select_aggregator(args, registry)
+        aggregator_value = (
+            aggregator_record.ref if aggregator_record is not None else None
         )
+        if getattr(args, "benchmark", None) is not None:
+            spec = load_benchmark(args.benchmark)
+            explicit_seeds = _explicit_seeds(args)
+            effective_seeds = (
+                explicit_seeds if explicit_seeds is not None else list(spec.seeds)
+            )
+            result = run_benchmark(
+                spec,
+                target=target,
+                seeds=effective_seeds,
+                runner=runner,
+                ledger=ledger,
+                registry=registry,
+                run_id=args.run_id,
+                judge_config=judge_config,
+                target_fingerprint=args.target_fingerprint,
+                aggregator=aggregator_value,
+            )
+        else:
+            seeds = _parse_int_list(args)
+            dataset_record = _select_record(
+                registry,
+                "dataset",
+                name=args.dataset,
+                version=args.dataset_version,
+                script_components=script_components,
+            )
+            test_record = _select_record(
+                registry,
+                "test",
+                name=args.test,
+                version=args.test_version,
+                plugin=args.plugin,
+                script_components=script_components,
+            )
+            evaluator_record = _select_record(
+                registry,
+                "evaluator",
+                name=args.evaluator,
+                version=args.evaluator_version,
+                plugin=args.plugin,
+                mode=domain_mode,
+                script_components=script_components,
+            )
+            result = eval_run(
+                dataset=dataset_record.ref,
+                test=test_record.ref,
+                evaluator=evaluator_record.ref,
+                target=target,
+                seeds=seeds,
+                benchmark_id=args.benchmark_id,
+                runner=runner,
+                ledger=ledger,
+                registry=registry,
+                strict_lock=args.strict_lock,
+                run_id=args.run_id,
+                judge_config=judge_config,
+                target_fingerprint=args.target_fingerprint,
+                aggregator=aggregator_value,
+            )
     finally:
         if domain_mode is not None:
             if previous_mode is None:
@@ -403,6 +449,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "metric_results": [
             item.model_dump(mode="json") for item in result.metric_results
         ],
+        "report": (
+            result.report.model_dump(mode="json")
+            if result.report is not None
+            else None
+        ),
+        "reports": [
+            item.report.model_dump(mode="json")
+            for item in (result.runs or (result,))
+            if item.report is not None
+        ],
+        "report_path": str(ledger.report_path(result.run_id)),
     }
     if slurm_info is not None:
         script_path = getattr(runner, "last_script_path", None)
@@ -543,13 +600,17 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
             registry,
             script_components,
         )
+        aggregator_record = _select_aggregator(args, registry)
         result = re_eval(
             args.run_id,
-            [record.target for record in evaluator_records],
+            [record.ref for record in evaluator_records],
             strict_lock=args.strict_lock,
             ledger=ledger,
             registry=registry,
             new_run_id=args.new_run_id,
+            aggregator=(
+                aggregator_record.ref if aggregator_record is not None else None
+            ),
         )
     finally:
         if domain_mode is not None:
@@ -570,6 +631,12 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
         "metric_results": [
             item.model_dump(mode="json") for item in result.metric_results
         ],
+        "report": (
+            result.report.model_dump(mode="json")
+            if result.report is not None
+            else None
+        ),
+        "report_path": str(ledger.report_path(result.run_id)),
     }
     _emit(payload)
     return 0
@@ -602,6 +669,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         strict_lock=True,
         registry=registry,
     )
+    report_path = ledger.report_path(args.run_id)
+    report = (
+        ledger.load_report(args.run_id)
+        if report_path.is_file()
+        else None
+    )
     payload = {
         "status": "ok",
         "command": "verify",
@@ -613,6 +686,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "execution_count": len(executions),
         "evaluation_count": len(evaluations),
         "metric_result_count": len(metric_results),
+        "report_path": str(report_path),
+        "report": report.model_dump(mode="json") if report is not None else None,
     }
     _emit(payload)
     return 0
@@ -648,6 +723,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run")
     run_parser.add_argument("--plugin", default=None)
     run_parser.add_argument("--script", default=None)
+    run_parser.add_argument("--benchmark", default=None)
     run_parser.add_argument("--mode", default="e2e")
     run_parser.add_argument(
         "--runtime",
@@ -671,6 +747,8 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--test-version", default=None)
     run_parser.add_argument("--evaluator", default=None)
     run_parser.add_argument("--evaluator-version", default=None)
+    run_parser.add_argument("--aggregator", default=None)
+    run_parser.add_argument("--aggregator-version", default=None)
     run_parser.add_argument("--judge-config", default=None)
     run_parser.add_argument("--target-fingerprint", default=None)
     _add_common_output(run_parser)
@@ -694,6 +772,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     reeval_parser.add_argument("--metric-version", default=None)
+    reeval_parser.add_argument("--aggregator", default=None)
+    reeval_parser.add_argument("--aggregator-version", default=None)
     reeval_parser.add_argument("--strict-lock", action="store_true")
     reeval_parser.add_argument("--new-run-id", default=None)
     _add_common_output(reeval_parser)

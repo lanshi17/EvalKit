@@ -8,17 +8,18 @@ EvalKit is a lightweight, plugin-based evaluation toolkit for teams that need tr
 
 - **Reproducible by default** — frozen `RunManifest`s, digest-locked `ArtifactRef`s, seeds, environment digests, and `judge_config` audit metadata.
 - **Fail-closed, not best-effort** — tampered digests raise `DigestMismatchError`; strict mode never silently falls back to `latest`.
-- **Fast iteration** — zero-inference `re-eval` upgrades evaluators/metrics; multi-seed `compare` reports `mean`, `std`, `ok_count`, and `skipped_count`.
+- **Fast iteration** — zero-inference `re-eval` upgrades evaluators/metrics; multi-seed `compare` reports `mean`, `std`, 95% confidence intervals, `ok_count`, and `skipped_count`.
 - **Clean statistics** — failed/timeout samples are isolated as `skipped` instead of polluting valid-sample means.
 - **Domain-neutral core** — `evalkit/core/` stays free of domain logic; RAG QA and IE ship as plugins, and your own plugins register via `evalkit.components` entry points.
+- **Declarative benchmarks** — the same registry accepts Python decorators and locked YAML/JSON benchmark specs; `@aggregator` components and built-in metric specs produce persisted `Report`s.
 - **Laptop to HPC** — one `Runner` contract across local, multiprocessing, and optional Slurm execution (including dry-run script generation and failed-shard recovery).
 
 ## What's Inside
 
 | Area | What you get |
 | --- | --- |
-| `evalkit/core/` | Pydantic v2 contracts, canonical hashing, decorators, registry, local/multiprocessing runners, experiment ledger |
-| `evalkit/plugins/rag_qa/` | RAG QA modes (`retrieval_only`, `generation_only`, `e2e`), retrieval/generation/citation metrics, injectable Judge protocol |
+| `evalkit/core/` | Pydantic v2 contracts, canonical hashing, decorators, registry, YAML/JSON benchmark loader, report aggregation, local/multiprocessing runners, experiment ledger |
+| `evalkit/plugins/rag_qa/` | RAG QA modes (`retrieval_only`, `generation_only`, `e2e`), retrieval/generation/citation/latency/token metrics, injectable Judge protocol |
 | `evalkit/plugins/ie/` | NER/relation/attribute/nested-JSON schemas, canonical JSON normalization with explicit alias locks, entity/relation/field/schema metrics |
 | `evalkit/runtime_slurm/` | Optional Slurm adapter (`sbatch` / `squeue` / `scancel`, Job Array recovery, dry-run manifest parity) |
 | `evalkit/cli/` | `evalkit` CLI: `run`, `re-eval`, `compare`, `verify` |
@@ -39,6 +40,9 @@ python3 -m venv --system-site-packages .venv
 # Run a RAG QA or IE experiment (script provides dataset + target)
 .venv/bin/evalkit run --plugin rag_qa --script my_experiment.py --mode e2e --seeds 42 2026
 
+# Run a locked declarative benchmark (YAML/JSON component refs)
+.venv/bin/evalkit run --benchmark bench.yaml --script my_experiment.py
+
 # Inspect a Slurm job script without submitting it
 .venv/bin/evalkit run --plugin rag_qa --script my_experiment.py --mode e2e --slurm --dry-run
 
@@ -56,9 +60,10 @@ All commands write runs under `.evalkit/runs` by default (`--output-dir` to over
 - **[SPEC.md](SPEC.md)** — V1 observable behavior, contracts, and acceptance conditions.
 - **[ARCH-001](docs/architecture/ARCH-001-evalkit-v1.md)** — V1.0 architecture baseline and staged delivery plan.
 - **[ADR-001](docs/adr/ADR-001-core-contracts.md)** — core contract and registry design decisions.
+- **[ADR-002](docs/adr/ADR-002-v1-completion-contracts.md)** — V1 completion design for benchmarks, reports, intervals, and execution metadata.
 - **[AGENTS.md](AGENTS.md)** — repository charter, boundaries, and verification rules.
 - **[docs/tasks/](docs/tasks/)** / **[docs/evidence/](docs/evidence/)** — task traces and local verification evidence.
 
 ## Status
 
-V1.0 baseline: **41 tests passing** across PR-1 to PR-5. No CI/type/lint configuration yet; checks are local-only. Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
+V1.0 baseline plus completion contracts (TASK-008): **49 tests passing** across PR-1 to PR-5 and V1 completion suites. No CI/type/lint configuration yet; checks are local-only. Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.

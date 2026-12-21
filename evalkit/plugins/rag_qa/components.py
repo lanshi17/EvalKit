@@ -22,6 +22,8 @@ from .metrics import (
     make_citation_precision_metric,
     make_context_recall_metric,
     make_faithfulness_metric,
+    make_latency_metric,
+    make_token_usage_metric,
 )
 from .schema import (
     RAG_QA_MODES,
@@ -133,8 +135,16 @@ def make_rag_evaluator(
             version=version,
             registry=registry,
         )
+        latency = make_latency_metric(
+            version=version,
+            registry=registry,
+        )
+        token_usage = make_token_usage_metric(
+            version=version,
+            registry=registry,
+        )
         if mode == "retrieval_only":
-            metric_funcs = [recall, citation]
+            metric_funcs = [recall, citation, latency, token_usage]
         else:
             answer = make_answer_correctness_metric(
                 match=answer_match,
@@ -150,9 +160,9 @@ def make_rag_evaluator(
                 registry=registry,
             )
             metric_funcs = (
-                [answer, faith]
+                [answer, faith, latency, token_usage]
                 if mode == "generation_only"
-                else [recall, answer, faith, citation]
+                else [recall, answer, faith, citation, latency, token_usage]
             )
     if not metric_funcs:
         raise SchemaError("rag_qa evaluator requires at least one metric")
@@ -217,6 +227,8 @@ def register_components(
     answer = make_answer_correctness_metric(registry=active)
     faith = make_faithfulness_metric(registry=active)
     citation = make_citation_precision_metric(registry=active)
+    latency = make_latency_metric(registry=active)
+    token_usage = make_token_usage_metric(registry=active)
     retrieval_eval = make_rag_evaluator(
         "retrieval_only",
         artifact_id="rag_qa_retrieval_eval",
@@ -239,6 +251,8 @@ def register_components(
         answer,
         faith,
         citation,
+        latency,
+        token_usage,
         retrieval_eval,
         generation_eval,
         e2e_eval,

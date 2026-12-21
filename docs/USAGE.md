@@ -2,7 +2,7 @@
 
 本指南面向希望把 EvalKit 接入真实 **RAG QA** 或 **信息抽取（IE）** 项目的开发者，覆盖安装、CLI 工作流、Python API、插件扩展、Judge 配置、账本与恢复、Slurm dry-run，以及常见问题排查。
 
-权威契约与设计基线见 [SPEC.md](../SPEC.md)、[ARCH-001](architecture/ARCH-001-evalkit-v1.md) 与 [ADR-001](adr/ADR-001-core-contracts.md)；仓库规则见 [AGENTS.md](../AGENTS.md)；概览见 [README.md](../README.md)。
+权威契约与设计基线见 [SPEC.md](../SPEC.md)、[ARCH-001](architecture/ARCH-001-evalkit-v1.md)、[ADR-001](adr/ADR-001-core-contracts.md) 与 [ADR-002](adr/ADR-002-v1-completion-contracts.md)；仓库规则见 [AGENTS.md](../AGENTS.md)；概览见 [README.md](../README.md)。
 
 ## 1. 快速上手
 
@@ -28,7 +28,7 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/evalkit --help
 ```
 
-当前基线包含 41 项测试（PR-1 契约门禁 15、PR-2 账本/执行器 9、PR-3 插件 e2e 5、PR-4 Slurm 6、PR-5 CLI e2e 6）。仓库尚无 CI、类型检查或 lint 配置，相关检查属于 `local-only`。
+当前基线包含 49 项测试（PR-1 契约门禁 15、PR-2 账本/执行器 9、PR-3 插件 e2e 5、PR-4 Slurm 6、PR-5 CLI e2e 6、V1 completion contract 6 + e2e 2）。仓库尚无 CI、类型检查或 lint 配置，相关检查属于 `local-only`。
 
 ### 1.2 数据流心智模型
 
@@ -123,7 +123,7 @@ target = MyRagTarget()
 - `--seeds` 支持空格或逗号分隔，也支持 `--seed` 单值；多 seed 会生成多个 run id，例如 `rag-e2e-seed-42`、`rag-e2e-seed-2026`。
 - `--concurrency` 控制本地 runner 并发度；`--runtime mp` 可切换 `MultiprocessingRunner`（需可序列化的组件/目标）。
 - `--strict-lock` 会拒绝隐式 `latest` 解析，并强制校验组件 digest。
-- CLI 成功时向 stdout 输出 JSON（含 `run_id`、`run_ids`、`manifest`、`manifest_path`、`summary`、`metric_results`）；错误向 stderr 输出 JSON 并返回非零退出码。
+- CLI 成功时向 stdout 输出 JSON（含 `run_id`、`run_ids`、`manifest`、`manifest_path`、`summary`、`metric_results`、`report`、`reports`、`report_path`）；错误向 stderr 输出 JSON 并返回非零退出码。
 
 ### 2.1 CLI 脚本契约
 
@@ -134,6 +134,51 @@ target = MyRagTarget()
 3. 需要自定义 test/evaluator/metric 时，使用 `evalkit.core` 的装饰器（或插件工厂函数）；可通过 `--dataset`、`--dataset-version`、`--test`、`--test-version`、`--evaluator`、`--evaluator-version` 显式指定组件 id 与版本。
 
 如果不传 `--plugin`，CLI 会优先使用脚本内注册的 test/evaluator；如果注册了多个同类组件，需要使用显式 id 消除歧义。
+
+### 2.2 YAML/JSON 声明式 Benchmark
+
+声明式 Benchmark 与装饰器共用同一个 `ComponentRegistry`，但文件中的组件引用必须全部是显式锁定 `ArtifactRef`（`artifact_id`、精确 SemVer、`digest`）；`strict_lock` 固定为 `true`，不能写成 `false`，也不接受 `latest`。示例 `bench.yaml`：
+
+```yaml
+schema_version: "1.0.0"
+benchmark_id: my-benchmark
+dataset:
+  artifact_id: my_rag_dataset
+  version: 1.0.0
+  digest: sha256:...
+test:
+  artifact_id: rag_qa_test
+  version: 1.0.0
+  digest: sha256:...
+evaluators:
+  - artifact_id: rag_qa_e2e_eval
+    version: 1.0.0
+    digest: sha256:...
+metrics:
+  - artifact_id: context_recall_at_k
+    version: 1.0.0
+    digest: sha256:...
+aggregator:
+  artifact_id: my_aggregator
+  version: 1.0.0
+  digest: sha256:...
+seeds: [42, 2026]
+```
+
+运行：
+
+```bash
+.venv/bin/evalkit run --benchmark bench.yaml --script my_experiment.py \
+  --output-dir .evalkit/runs --run-id bench-run
+```
+
+要点：
+
+- `--script` 继续提供 dataset/target 或脚本内组件；`--benchmark` 指定 declarative 定义，`--seeds` 显式覆盖 YAML 中的 `seeds`，`--aggregator` 可覆盖 YAML 中的 aggregator。
+- 省略 `metrics` 时由 evaluator metadata 推导；显式提供 `metrics` 时必须与 evaluator metadata 的 metric refs 完全一致，否则抛 `SchemaError`。`seeds` 不允许重复。
+- 显式调用方的 `judge_config`/`target_fingerprint` 参数可以覆盖 YAML/JSON 中对应字段；未传时使用声明值。执行前会以 strict lock 校验 aggregator 与 metric refs，避免推理后才失败。
+- 加载、digest 校验、metrics 校验或执行失败均 fail-closed：CLI 向 stderr 输出 JSON 错误并返回非零退出码。
+- Python 等价入口为 `load_benchmark(path)` + `run_benchmark(spec, target=..., ledger=..., registry=...)`。
 
 ## 3. 用 CLI 跑通一个 IE 示例
 
@@ -192,13 +237,14 @@ target = MyIExtractor()
 
 ## 4. Python API：不用 CLI 的等价工作流
 
-`evalkit.core` 暴露完整编程接口：装饰器、`ComponentRegistry`、`LocalRunner`、`MultiprocessingRunner`、`ExperimentLedger`、`eval_run`、`re_eval`、`compare`。
+`evalkit.core` 暴露完整编程接口：装饰器、`ComponentRegistry`、`LocalRunner`、`MultiprocessingRunner`、`ExperimentLedger`、`eval_run`、`re_eval`、`compare`、`load_benchmark`、`run_benchmark`、`build_report`。
 
 ```python
 from evalkit.core import (
     ComponentRegistry,
     ExperimentLedger,
     LocalRunner,
+    aggregator,
     dataset,
     evaluator,
     eval_run,
@@ -255,7 +301,36 @@ result = eval_run(
 print(result.run_id, result.summary())
 ```
 
-### 4.1 多 seed、重评分与对比
+### 4.1 Aggregator 与 Report
+
+每个 run 在 `MetricResult` 落盘后会生成 `Report` 并写入 `report.json`。自定义聚合使用 `@aggregator`，接收经过 `missing_policy` 处理的有效分数列表，返回标量或 `{"score": ..., "details": ...}`：
+
+```python
+@aggregator("mean_or_max", version="1.0.0", registry=registry)
+def aggregate_scores(scores):
+    return {"score": max(scores), "details": {"seen": len(scores)}}
+
+result = eval_run(
+    dataset=load_data,
+    test=run_test,
+    evaluator=evaluate,
+    target=dummy_target,
+    ledger=ledger,
+    registry=registry,
+    run_id="agg-run",
+    aggregator=aggregate_scores,  # 也可用 aggregators={"exact_match": aggregate_scores}
+)
+print(result.report.model_dump(mode="json"))
+```
+
+不传自定义 aggregator 时，按 `MetricSpec.aggregation`（`mean`、`weighted_mean`、`micro_f1`、`macro_f1`）以及 `missing_policy`（`skip`、`zero`、`nan`、`error`）聚合：
+
+- `weighted_mean` 读取每个 `MetricResult.details["weight"]`，缺失时回退 mean；
+- `micro_f1` 汇总 `details` 的 `tp`/`fp`/`fn` 计算 `2tp/(2tp+fp+fn)`（缺失时回退 mean）；
+- `macro_f1` 使用有效样本分数均值；`skip` 忽略 skipped/error，`zero` 记 0 分，`nan`/`error` 在存在缺失时分别产出 `skipped`/`error` 的 `MetricReport`；
+- `Report` 进入 `integrity.json` 校验，可用 `ledger.load_report(run_id, strict_lock=True)` 读取。
+
+### 4.2 多 seed、统计区间、重评分与对比
 
 ```python
 # 多 seed：每个 seed 生成独立 run_id，返回 result.run_ids 与 result.comparison
@@ -294,16 +369,23 @@ print(upgraded.run_id, upgraded.reeval_of, upgraded.summary())
 
 # 比较多个 run（同一 ledger 下）
 comparison = ledger.compare(multi.run_ids)
-print(comparison["exact_match"]["mean"], comparison["exact_match"]["std"])
+print(
+    comparison["exact_match"]["mean"],
+    comparison["exact_match"]["std"],
+    comparison["exact_match"]["ci95_low"],
+    comparison["exact_match"]["ci95_high"],
+)
 ```
 
 `re_eval` 会：
 
 - 读取源 run 的 `ExecutionRecord` 与 `EvaluationRecord`，不调用任何 `Test`；
-- 写入新的 run 目录与新的 `RunManifest`；
+- 写入新的 run 目录、新的 `RunManifest` 与新的 `Report`（复用 execution 的 `usage`/`latency_ms`）；
 - 不修改源 `run_id` 下任何文件，适合快速迭代 Metric、Evaluator 或 Judge Prompt。
 
-### 4.2 校验完整性
+统计区间在 `mean`/`std` 基础上附加 `ci95_low`/`ci95_high`：多 run 对 seed 均值使用 t 分布 95% 区间，单 run 对样本分数计算；样本数不足 2 时为 `null`。
+
+### 4.3 校验完整性
 
 ```python
 manifest, executions, evaluations, metric_results = ledger.verify_run(
@@ -313,7 +395,7 @@ manifest, executions, evaluations, metric_results = ledger.verify_run(
 )
 ```
 
-校验包括：`integrity.json` 文件摘要、记录间 `ArtifactRef` 跨引用一致性，以及 registry 中已知组件 callable 的 digest 重算。任何篡改都会抛出 `DigestMismatchError` / `SchemaError`，Python API 调用方应将其视为失败。CLI 的 `verify` 会把异常转换为 JSON 错误与非零退出码。
+校验包括：`integrity.json` 文件摘要（含 `report.json`）、记录间 `ArtifactRef` 跨引用一致性，以及 registry 中已知组件 callable 的 digest 重算。任何篡改都会抛出 `DigestMismatchError` / `SchemaError`，Python API 调用方应将其视为失败。CLI 的 `verify` 会把异常转换为 JSON 错误与非零退出码，并输出 `report_path` 与已校验的 `report`。
 
 ## 5. RAG QA 插件详解
 
@@ -328,6 +410,7 @@ output = validate_rag_output(
         "answer": "Paris",
         "contexts": ["ctx-1 Paris is the capital of France"],
         "citations": ["ctx-1"],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 4},
     },
     mode="e2e",
 )
@@ -339,12 +422,18 @@ output = validate_rag_output(
 | `generation_only` | `answer: str` |
 | `e2e` | `answer: str`, `contexts: list[str]`, `citations: list[str]` |
 
+所有模式均接受可选 `usage: dict[str, float]`（非负有限数值）；它通过保留键从 Test prediction 弹出，写入 `ExecutionRecord.usage` 并透传到 `EvaluationRecord`，不会污染落盘 prediction。Test 输出中的 `"usage"` 与 `"trace"` 一样属于保留键；非法 usage 会让该样本降级为 `failed`。
+
 ### 5.2 指标与配置
 
 - `context_recall_at_k`：支持 `k` 配置与 `match`（`auto`/`id`/`text`）；通过 `make_context_recall_metric(k=5, match="text")` 生成带配置的 metric 组件。
 - `answer_correctness`：支持 `match="exact"|"normalized"`；传入 `judge` 可切换为可注入 Judge。
 - `faithfulness`：未传 `judge` 时使用离线规则 fallback（基于 context/reference 的词项覆盖率）；传入 Judge 时完全由 Judge 评分。
 - `citation_precision`：按 reference citations（缺省时回退到 reference contexts）计算精确率。
+- `latency_ms`：`direction="minimize"`，读取 `EvaluationRecord.latency_ms`（Runner 自动计时），缺少时返回 `skipped`。
+- `token_usage`：`direction="minimize"`，读取 `EvaluationRecord.usage`：优先使用 `total_tokens`，否则对 usage 数值求和；缺少 usage 时返回 `skipped`。
+
+默认的 `rag_qa_retrieval_eval` / `rag_qa_generation_eval` / `rag_qa_e2e_eval` 都会输出质量指标以及 `latency_ms`、`token_usage`；自定义 `metrics=[...]` 时完全使用调用方给定的指标列表。
 
 ### 5.3 注入 Judge 与 `judge_config`
 
@@ -450,7 +539,7 @@ mp = MultiprocessingRunner(concurrency=2, timeout_s=30.0)
 - 单样本异常 → `ExecutionRecord(status="failed", error={...})`；超时 → `status="timeout"`；批次继续。
 - `LocalRunner` 使用 daemon 线程，超时后立即返回但不会强杀仍在运行的线程；`MultiprocessingRunner` 超时后会 terminate/kill 子进程。
 - 幂等键为 `(run_id, sample_id, test_ref.digest)`：重跑时 ledger 中 `status == "ok"` 的样本自动跳过，`failed`/`timeout` 样本重试。
-- `Test` 返回的 prediction 若包含 `"trace"`，会从 prediction 弹出并外置写入 JSONL，`ExecutionRecord.trace_ref` 指向该文件。
+- `Test` 返回的 prediction 若包含 `"trace"`，会从 prediction 弹出并外置写入 JSONL，`ExecutionRecord.trace_ref` 指向该文件；若包含 `"usage"`，会校验后写入 `ExecutionRecord.usage`。
 
 ### 7.2 账本目录
 
@@ -462,12 +551,13 @@ mp = MultiprocessingRunner(concurrency=2, timeout_s=30.0)
 ├── executions.jsonl
 ├── evaluations.jsonl
 ├── metrics.jsonl
+├── report.json         # Report（聚合指标），纳入 integrity
 ├── integrity.json
 ├── traces/              # Test 返回 trace 时写入
 └── slurm/               # SlurmRunner 的工作脚本、配置摘要、计划与结果
 ```
 
-`manifest.json` 冻结 `RunManifest`；`strict_lock=True` 时所有 `ArtifactRef` 会重新校验 digest，并检查落盘文件完整性。`integrity.json` 防止手工修改 JSON/JSONL 后静默通过 verify。
+`manifest.json` 冻结 `RunManifest`；`strict_lock=True` 时所有 `ArtifactRef` 会重新校验 digest，并检查落盘文件完整性。`integrity.json` 防止手工修改 JSON/JSONL/`report.json` 后静默通过 verify。`compare` 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`。
 
 ### 7.3 Slurm 扩展
 
@@ -567,9 +657,9 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件；多个�
 
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
-| `evalkit run` | `--plugin`, `--script`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--evaluator` 及 version、`--judge-config`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验并生成 Manifest/记录/指标 |
-| `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--strict-lock`, `--new-run-id`, `--output-dir` | 零推理重评分并写入新 run |
-| `evalkit compare` | `run_ids...`, `--strict-lock`, `--output-dir` | 输出每指标 `mean`、`std`、`ok_count`、`skipped_count` |
+| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report |
+| `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--output-dir` | 零推理重评分并写入新 run/Report |
+| `evalkit compare` | `run_ids...`, `--strict-lock`, `--output-dir` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count` |
 | `evalkit verify` | `run_id`, `--script`, `--output-dir` | 严格校验 Manifest/ArtifactRef/文件完整性，篡改返回非零 |
 
 `--output-dir` 默认 `.evalkit/runs`。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
@@ -579,6 +669,10 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件；多个�
 | 现象 | 原因与处理 |
 | --- | --- |
 | `No dataset component found` | `evalkit run` 需要 `--script` 中定义 `@dataset`，或通过插件/显式 `--dataset` 提供数据集组件 |
+| 声明式 Benchmark 报 `SchemaError` | `strict_lock` 必须为 true、字段不可多余、`metrics` 必须与 evaluator metadata 完全一致；文件必须是 `.yaml`/`.yml`/`.json` 或映射 |
+| 声明式 Benchmark 报 `DigestMismatchError` | YAML/JSON 中 `ArtifactRef.digest` 与 registry/组件源码不一致；重新从 `__evalkit_ref__` 生成锁定引用 |
+| `latency_ms`/`token_usage` 为 `skipped` | 没有执行延迟或目标未返回保留键 `usage`；让 target/test 输出 `usage`，或检查 `EvaluationRecord` 字段 |
+| `Report` 聚合为 `error`/`skipped` | 检查 `MetricSpec.missing_policy`（`nan`/`error` 在存在缺失时产出对应状态）与自定义 aggregator 返回值是否为有限数值 |
 | `Ambiguous evaluator/test component` | 同一 registry 中有多个同类组件；使用 `--evaluator` / `--evaluator-version` 或 `--test` 显式选择 |
 | `Cannot hash callable source` | `@dataset` / `@test` 等组件必须定义在真实 `.py` 文件中（`inspect.getsource` 无法从 REPL 或交互式 lambda 提取源码） |
 | `VersionLockError` | `strict_lock=True` 禁止隐式 `latest`；提供精确 SemVer 或使用带精确 `__evalkit_ref__` 的组件 |
@@ -597,5 +691,6 @@ python3 "$BTAE_SKILL/scripts/check-docs-links.py" --root . --check-ids AGENTS.md
 ```
 
 - 任务记录在 [docs/tasks/](tasks/)，验证证据在 [docs/evidence/](evidence/)。
+- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md) 与 [ADR-002](adr/ADR-002-v1-completion-contracts.md)。
 - `evalkit/core/` 的纯净边界由 AST 契约门禁持续检查（禁止领域插件、Slurm 命令等业务依赖）。
 - 修改 core 契约、Manifest/Output schema 或插件输出契约前，请先阅读 [AGENTS.md](../AGENTS.md) 的锁定规则与 [SPEC.md](../SPEC.md)。
