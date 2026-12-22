@@ -107,7 +107,8 @@ def scope_files(mode: str, rev: str) -> list[str]:
 
 def range_tip(rev: str) -> str:
     """The tip whose blobs get published: B in A..B, or the rev itself."""
-    return rev.split("..", 1)[1] if ".." in rev else rev
+    normalized = rev.replace("...", "..") if "..." in rev else rev
+    return normalized.split("..", 1)[1] if ".." in normalized else rev
 
 
 def content_for(name: str, mode: str, rev: str, truncated: list[str]) -> str | None:

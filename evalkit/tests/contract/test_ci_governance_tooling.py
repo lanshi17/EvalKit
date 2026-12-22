@@ -68,3 +68,41 @@ def test_ci_and_release_workflows_are_valid_yaml_and_cover_required_gates() -> N
     assert "id-token: write" in release_text
     assert "GITHUB_REF_NAME" in release_text
 
+
+def test_secrets_scan_accepts_triple_dot_pull_request_range(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    commands = [
+        ["git", "init", "-b", "master"],
+        ["git", "config", "user.email", "ci@example.invalid"],
+        ["git", "config", "user.name", "CI"],
+    ]
+    for command in commands:
+        subprocess.run(command, cwd=repo, check=True, capture_output=True)
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.txt"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "feature"], cwd=repo, check=True, capture_output=True)
+    (repo / "feature.txt").write_text("feature\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.txt"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feature"], cwd=repo, check=True, capture_output=True)
+
+    scanner = ROOT / "scripts" / "secrets-scan.py"
+    result = subprocess.run(
+        [sys.executable, str(scanner), "--range", "master...feature"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "clean" in result.stdout
+
+    bad = subprocess.run(
+        [sys.executable, str(scanner), "--range", "master...missing"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2
