@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evalkit-core"
-version = "1.0.5"
+version = "1.0.6"
 description = "Reproducible, plugin-based AI evaluation framework with fail-closed contracts and experiment ledgers (EvalKit V1)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -25,6 +25,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/lanshi17/EvalKit"
+Documentation = "https://docs.lanshi.dev/projects/evalkit/"
 Repository = "https://github.com/lanshi17/EvalKit"
 Issues = "https://github.com/lanshi17/EvalKit/issues"
 
