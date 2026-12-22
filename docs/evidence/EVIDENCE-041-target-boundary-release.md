@@ -17,12 +17,12 @@ checker: pypi-json
 checker_version: pypi-api
 command: ["curl", "https://pypi.org/pypi/evalkit-core/1.0.8/json"]
 cwd: .
-started_at: 2026-12-22T03:56:00Z
-finished_at: 2026-12-22T03:56:00Z
-exit_code: 1
+started_at: 2026-12-22T03:59:03Z
+finished_at: 2026-12-22T03:59:04Z
+exit_code: 0
 expected_exit_code: 0
 termination_reason: null
-result: pending
+result: passed
 validity: unknown
 input_manifest:
     - path: evalkit/pyproject.toml
@@ -31,5 +31,5 @@ input_manifest:
       sha256: f25a0a3e3a2fda0493d0279fe0f0cf6625d732215716aa948368f6344275d071
     - path: evalkit/core/targets.py
       sha256: b70a3ac4206e99235db72a42bc416f1cdef925e667ac3fc9394cb6e8c36fceed
-summary: "pending release and PyPI 1.0.8 verification."
+summary: "evalkit-core 1.0.8 published; PyPI info.version 1.0.8, project_urls.Documentation and description docs URL verified (curl exit 0, assertions passed)."
 ```
