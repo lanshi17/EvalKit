@@ -17,12 +17,12 @@ checker: pypi-json
 checker_version: pypi-api
 command: ["curl", "https://pypi.org/pypi/evalkit-core/1.0.7/json"]
 cwd: .
-started_at: 2026-12-22T03:40:00Z
-finished_at: 2026-12-22T03:40:00Z
-exit_code: 1
+started_at: 2026-12-22T03:44:51Z
+finished_at: 2026-12-22T03:44:52Z
+exit_code: 0
 expected_exit_code: 0
 termination_reason: null
-result: pending
+result: passed
 validity: unknown
 input_manifest:
     - path: evalkit/README.md
@@ -31,5 +31,5 @@ input_manifest:
       sha256: e58c57102e09eaf4d2ba358e681db2dc60bfc0632259c2c524d151d9bb0dbdf2
     - path: evalkit/__init__.py
       sha256: cd29aad7440901be5e16711be61968a84e466d8a3bbe45de26cb62726f0e6cac
-summary: "pending release and PyPI description documentation URL verification."
+summary: "evalkit-core 1.0.7 published; PyPI info.description contains https://docs.lanshi.dev/projects/evalkit/ (length 2348) and project_urls.Documentation matches; curl exit 0 and assertions passed."
 ```

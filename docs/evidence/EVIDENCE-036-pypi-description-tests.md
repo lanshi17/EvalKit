@@ -17,8 +17,8 @@ checker: pytest+build
 checker_version: 9.0.2
 command: [".venv/bin/python", "-m", "pytest", "-q", "evalkit/tests/"]
 cwd: .
-started_at: 2026-12-22T03:38:30Z
-finished_at: 2026-12-22T03:38:45Z
+started_at: 2026-12-22T03:43:58Z
+finished_at: 2026-12-22T03:44:04Z
 exit_code: 0
 expected_exit_code: 0
 termination_reason: null

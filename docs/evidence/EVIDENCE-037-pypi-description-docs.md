@@ -17,8 +17,8 @@ checker: check-docs-links+git-diff-check
 checker_version: repo-native
 command: ["python3", "scripts/check-docs-links.py", "--root", ".", "--check-ids", "AGENTS.md", "SPEC.md", "README.md", "docs"]
 cwd: .
-started_at: 2026-12-22T03:41:48Z
-finished_at: 2026-12-22T03:41:48Z
+started_at: 2026-12-22T03:44:52Z
+finished_at: 2026-12-22T03:44:52Z
 exit_code: 0
 expected_exit_code: 0
 termination_reason: null
