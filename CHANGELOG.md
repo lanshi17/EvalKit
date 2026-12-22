@@ -1,0 +1,136 @@
+# Changelog
+
+All notable changes to `evalkit-core` are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+versions follow [Semantic Versioning](https://semver.org/).
+
+## [1.0.9] - 2026-12-22
+
+Staged by TASK-016; publish by tagging `v1.0.9` through the release workflow.
+
+### Added
+
+- Root `CHANGELOG.md` linked from `README.md` and the PyPI package README
+  (`evalkit/README.md`).
+- Migration notes for the 1.0.8 target-helper move and a table of `@target`
+  locked-vs-runtime config semantics in `docs/USAGE.md` (§11.2).
+- Table-driven CLI target-resolution matrix tests in
+  `evalkit/tests/contract/test_cli_target_resolution_matrix.py` plus an e2e
+  benchmark locked-target conflict check.
+- Contract tests for `call_target_builder` signatures/config forwarding and for
+  `@target(config=...)` digest-only semantics.
+
+### Changed
+
+- `resolve_component` now lives in `evalkit.core.registry` and is exported in
+  its `__all__`; `evalkit.core.targets`, `evalkit.core.benchmark`,
+  `evalkit.core.ledger`, and `evalkit.runtime_slurm.runner` import it from
+  `registry`. `evalkit.core.runner.resolve_component` remains a compatible
+  re-export of the same function.
+- `call_target_builder` forwards runtime config only to a parameter named
+  `config` (positional-only, positional-or-keyword, or keyword-only) or
+  `**kwargs`. Other positional parameters are no longer filled with config, and
+  unsatisfiable required parameters raise `SchemaError` instead of failing with
+  a binding `TypeError`.
+- `@target(config=...)` semantics are documented explicitly: the decorator
+  config is locked-component identity (metadata + digest) only and is never
+  merged into the runtime config supplied by CLI `--config`,
+  `run_benchmark(target_config=...)`, or `resolve_target(config=...)`.
+- Package version staged at `1.0.9` (PyPI publication not performed in
+  TASK-016).
+
+### Fixed
+
+- Target factories with ordinary optional positional parameters no longer
+  receive runtime config accidentally.
+
+## [1.0.8] - 2026-12-22
+
+### Changed
+
+- Moved `call_target_builder` and `resolve_target` from `evalkit.core.runner`
+  to `evalkit.core.targets`; both remain exported from `evalkit` and
+  `evalkit.core`.
+- Collapsed duplicated legacy target fallback branches in CLI
+  `_resolve_cli_target` while preserving documented precedence.
+- Updated core/plugin boundary tests and `README.md`/`AGENTS.md` references.
+
+### Migration
+
+- Replace `from evalkit.core.runner import resolve_target` /
+  `from evalkit.core.runner import call_target_builder` with
+  `from evalkit import resolve_target, call_target_builder`,
+  `from evalkit.core import ...`, or
+  `from evalkit.core.targets import ...`. Deep imports from `runner` raise
+  `ImportError` (no re-export is kept for these two helpers).
+
+## [1.0.7] - 2026-12-22
+
+### Changed
+
+- PyPI package description links the published documentation site.
+
+## [1.0.6] - 2026-12-22
+
+### Changed
+
+- PyPI project metadata adds the `Documentation` project URL.
+
+## [1.0.5] - 2026-12-22
+
+### Added
+
+- Locked target adapter components: `@target` decorator, `target` component
+  kind, optional Benchmark/`RunManifest.target` refs, CLI `--target` /
+  `--target-version` and plugin target resolution, and CLI target-factory
+  verification (`--timeout-s`, strict verify coverage).
+
+## [1.0.4] - 2026-12-21
+
+### Added
+
+- GitHub Actions CI verification and tag-driven PyPI Trusted Publishing
+  release workflow; version-only release commit.
+
+## [1.0.3] - 2026-12-21
+
+### Fixed
+
+- Strict `verify` fails closed when `integrity.json` is missing, unreadable, or
+  malformed; runner seed propagation and seed-consumption reporting across
+  local/plugin execution.
+
+## [1.0.2] - 2026-12-21
+
+### Changed
+
+- Fail-closed reproducibility hardening: content/config digests, aggregation
+  semantics, metadata persistence, CLI metric-error gates, deterministic
+  target fingerprint protocol, and runner timeout documentation (ADR-003).
+
+## [1.0.1] - 2026-12-21
+
+### Added
+
+- V1 completion contracts: `@aggregator` and persistent `Report`, declarative
+  YAML/JSON Benchmarks, multi-seed comparison intervals, and ledger/report
+  integrity coverage.
+
+## [1.0.0] - 2026-12-19
+
+### Added
+
+- V1.0 baseline: core contracts/hashing/registry, local and multiprocessing
+  runners, experiment ledger, `rag_qa` and `ie` plugins, optional Slurm runtime
+  adapter, and `evalkit` CLI (`run`, `re-eval`, `compare`, `verify`).
+
+[1.0.9]: https://github.com/lanshi17/EvalKit/compare/v1.0.8...HEAD
+[1.0.8]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.8
+[1.0.7]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.7
+[1.0.6]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.6
+[1.0.5]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.5
+[1.0.4]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.4
+[1.0.3]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.3
+[1.0.2]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.2
+[1.0.1]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.1
+[1.0.0]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.0

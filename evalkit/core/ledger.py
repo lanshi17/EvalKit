@@ -39,7 +39,12 @@ from .errors import (
     SchemaError,
 )
 from .hashing import canonical_json, sha256_bytes, sha256_callable, sha256_file, sha256_obj
-from .registry import ComponentRecord, ComponentRegistry, default_registry
+from .registry import (
+    ComponentRecord,
+    ComponentRegistry,
+    default_registry,
+    resolve_component,
+)
 from .report import (
     _aggregate_metric,
     _metric_spec,
@@ -54,7 +59,6 @@ from .runner import (
     _safe_name,
     _write_trace_jsonl,
     normalize_samples,
-    resolve_component,
     test_consumes_seed,
     target_consumes_seed,
 )

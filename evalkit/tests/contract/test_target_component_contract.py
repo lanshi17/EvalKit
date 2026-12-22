@@ -16,6 +16,7 @@ from evalkit.core import (
     DigestMismatchError,
     ExperimentLedger,
     SchemaError,
+    call_target_builder,
     dataset as eval_dataset,
     evaluator as eval_evaluator,
     load_benchmark,
@@ -29,6 +30,7 @@ from evalkit.core import (
 
 def test_target_factory_helpers_have_clean_core_boundary_and_root_export() -> None:
     import evalkit
+    import evalkit.core.registry as registry_module
     import evalkit.core.runner as runner
     import evalkit.core.targets as targets
 
@@ -36,6 +38,91 @@ def test_target_factory_helpers_have_clean_core_boundary_and_root_export() -> No
     assert evalkit.resolve_target is targets.resolve_target
     assert not hasattr(runner, "call_target_builder")
     assert not hasattr(runner, "resolve_target")
+    assert registry_module.resolve_component is runner.resolve_component
+    assert targets.resolve_component is registry_module.resolve_component
+    assert "resolve_component" in registry_module.__all__
+    assert "resolve_component" in runner.__all__
+
+
+def test_call_target_builder_protocol_and_fail_closed_errors() -> None:
+    config = {"variant": "runtime"}
+
+    def no_params():
+        return "default"
+
+    def config_param(config=None):
+        return config
+
+    def positional_only(config=None, /):
+        return config
+
+    def keyword_only(*, config=None):
+        return config
+
+    def kwargs_factory(**kwargs):
+        return kwargs
+
+    def unrelated_optional(variant="default"):
+        return variant
+
+    def unrelated_required(cfg):
+        return cfg
+
+    def two_required(a, b):
+        return (a, b)
+
+    assert call_target_builder(no_params, config) == "default"
+    assert call_target_builder(config_param, config) == config
+    assert call_target_builder(positional_only, config) == config
+    assert call_target_builder(keyword_only, config) == config
+    assert call_target_builder(kwargs_factory, config) == {"config": config}
+    assert call_target_builder(unrelated_optional, config) == "default"
+    with pytest.raises(SchemaError, match="unsupported required parameter"):
+        call_target_builder(unrelated_required, config)
+    with pytest.raises(SchemaError, match="unsupported required parameter"):
+        call_target_builder(two_required, config)
+    with pytest.raises(SchemaError, match="callable factory"):
+        call_target_builder("not-callable", config)
+
+
+def test_target_decorator_config_is_locked_identity_not_runtime_config() -> None:
+    registry_a = ComponentRegistry()
+    registry_b = ComponentRegistry()
+
+    def _make(registry: ComponentRegistry, locked: dict[str, Any]):
+        @eval_target(
+            "locked_config_adapter",
+            version="1.0.0",
+            config=locked,
+            registry=registry,
+        )
+        def build_target(config=None):
+            return {"received": config, "locked": locked}
+
+        return build_target
+
+    locked_a = _make(registry_a, {"variant": "a"})
+    locked_b = _make(registry_b, {"variant": "b"})
+    assert locked_a.__evalkit_ref__.digest != locked_b.__evalkit_ref__.digest
+    assert locked_a.__evalkit_metadata__["config"] == {"variant": "a"}
+
+    runtime = {"variant": "runtime"}
+    adapter, record = resolve_target(
+        locked_a.__evalkit_ref__,
+        registry=registry_a,
+        strict_lock=True,
+        config=runtime,
+    )
+    assert record.ref == locked_a.__evalkit_ref__
+    assert record.metadata["config"] == {"variant": "a"}
+    assert adapter == {"received": runtime, "locked": {"variant": "a"}}
+
+    default_adapter, _ = resolve_target(
+        locked_a.__evalkit_ref__,
+        registry=registry_a,
+        strict_lock=True,
+    )
+    assert default_adapter == {"received": None, "locked": {"variant": "a"}}
 
 
 def _ref(ref: ArtifactRef) -> dict[str, Any]:

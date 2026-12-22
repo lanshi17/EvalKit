@@ -43,7 +43,7 @@ Dataset ─▶ Sample ─▶ Test ─▶ ExecutionRecord ─▶ EvaluationRecord
 ```
 
 - **Dataset**：返回样本列表（dict 或 `Sample`），每个样本至少包含 `sample_id` 与 `input`，可含 `reference`、`metadata`；`metadata` 会持久化到 `EvaluationRecord` 并可供 evaluator 读取。
-- **Target 组件与指纹**：target 可来自 legacy 脚本命名空间（`target`/`TARGET`/`build_target(config)`）或注册为 `@target` 锁定组件；组件 target 的 ref 写入 `RunManifest.target`。`RunManifest.target_fingerprint` 优先使用显式 `target_fingerprint`，其次 target 的 `__evalkit_fingerprint__`（或 `fingerprint` 属性），无显式指纹协议时回退到锁定 target ref digest；不可确定性指纹化对象（例如依赖 `repr` 内存地址）会抛 `SchemaError`。
+- **Target 组件与指纹**：target 可来自 legacy 脚本命名空间（`target`/`TARGET`/`build_target(config)`）或注册为 `@target` 锁定组件；组件 target 的 ref 写入 `RunManifest.target`。`@target(config=...)` 仅作为锁定配置进入 metadata 与 `ArtifactRef.digest`，不会合并进运行时 config（运行时 config 只来自 CLI `--config` 或 `run_benchmark(target_config=...)`，语义与解析优先级见 §11.2）。`RunManifest.target_fingerprint` 优先使用显式 `target_fingerprint`，其次 target 的 `__evalkit_fingerprint__`（或 `fingerprint` 属性），无显式指纹协议时回退到锁定 target ref digest；不可确定性指纹化对象（例如依赖 `repr` 内存地址）会抛 `SchemaError`。
 - **Test**：执行推理/抽取，返回 prediction dict；不可预期的单样本异常或超时会被降级为 `failed`/`timeout` 记录，不中断整批任务。
 - **Evaluator / Metric**：接收持久化的 `EvaluationRecord` 并产出每样本 `MetricResult`；对脏样本默认返回 `skipped`、`score=None`。
 - **Ledger**：把 Manifest、执行记录、评估记录、指标结果与 trace 写入本地目录，支持幂等续跑、免推理重评分、比较和完整性校验。
@@ -132,7 +132,7 @@ target = MyRagTarget()
 `--script` 加载的脚本应满足：
 
 1. 至少定义一个带 `@dataset` 装饰的 dataset 组件（脚本命名空间中的装饰函数会被 CLI 注册）。
-2. 定义一个模块级 `target`（或环境变量无关的 `TARGET` / `build_target(config)`；`--config` 解析结果会作为参数传入，未传时为 `None`）供插件 test 调用；target 应提供 `__evalkit_fingerprint__` 等稳定指纹。也可以改用 `@target("my_target_adapter", version="1.0.0")` 装饰工厂函数并通过 `--target`/`--plugin`/Benchmark `target` ref 选择，此时 target ref 会被锁定并写入 manifest。
+2. 定义一个模块级 `target`（或环境变量无关的 `TARGET` / `build_target(config)`；`--config` 解析结果会作为参数传入，未传时为 `None`）供插件 test 调用；target 应提供 `__evalkit_fingerprint__` 等稳定指纹。也可以改用 `@target("my_target_adapter", version="1.0.0")` 装饰工厂函数并通过 `--target`/`--plugin`/Benchmark `target` ref 选择，此时 target ref 会被锁定并写入 manifest；装饰器 `config=` 只参与锁定 digest，不传给工厂（见 §11.2）。
 3. 需要自定义 test/evaluator/metric 时，使用 `evalkit.core` 的装饰器（或插件工厂函数）；可通过 `--dataset`、`--dataset-version`、`--test`、`--test-version`、`--evaluator`、`--evaluator-version` 显式指定组件 id 与版本。
 
 如果不传 `--plugin`，CLI 会优先使用脚本内注册的 test/evaluator；如果注册了多个同类组件，需要使用显式 id 消除歧义。
@@ -185,7 +185,7 @@ seeds: [42, 2026]
 要点：
 
 - `--script` 继续提供 dataset/target 或脚本内组件；`--benchmark` 指定 declarative 定义，`--seeds` 显式覆盖 YAML 中的 `seeds`，`--aggregator` 可覆盖 YAML 中的 aggregator。若 YAML 声明了锁定 `target` ref，`run_benchmark` 会在推理前以 strict lock 解析并通过 `@target` 工厂构造 target，此时 CLI 的 `--target`/`--target-version` 会被拒绝以避免绕过锁定声明。
-- 未声明 Benchmark `target` 时，CLI 按显式 `--target`/`--target-version`、匹配 `--plugin` 前缀的唯一 target 组件、脚本 `@target` 组件、legacy 脚本命名空间 target 的顺序解析 target；多个候选需用 `--target` 显式选择。`--config` 会传给 `@target` 工厂（支持 `config` 位置参数、`config=` 关键字或 `**kwargs`，工厂无参数时不传）。
+- 未声明 Benchmark `target` 时，CLI 按显式 `--target`（可带 `--target-version`）、非 plugin 模式下的 legacy 脚本命名空间 target、匹配 `--plugin` 前缀或脚本注册的 `@target` 组件、legacy 回退的顺序解析 target；多个候选需用 `--target` 显式选择，指定 `--target-version` 时跳过 legacy（完整优先级矩阵见 §11.2，契约测试见 `evalkit/tests/contract/test_cli_target_resolution_matrix.py`）。`--config` 作为运行时 config 传给 `@target` 工厂：仅当工厂签名包含名为 `config` 的参数（位置、仅位置或 keyword-only）或 `**kwargs` 时传入；其他名称的位置参数不会被填充，存在无法满足的必需参数时抛 `SchemaError`，无参数工厂不传。`@target(config=...)` 只参与组件 digest 锁定，不会合并进运行时 config。
 - 省略 `metrics` 时由 evaluator metadata 推导；显式提供 `metrics` 时必须与 evaluator metadata 的 metric refs 完全一致，否则抛 `SchemaError`。`seeds` 不允许重复。
 - 显式调用方的 `judge_config`/`target_fingerprint` 参数可以覆盖 YAML/JSON 中对应字段；未传时使用声明值。执行前会以 strict lock 校验 target/aggregator/metric refs，避免推理后才失败。要让声明式 Benchmark 显式锁住缓存目标，可写入 `target` ref（推荐，同时锁定组件实现与 ref digest）以及 `target_fingerprint` 或由 CLI 传入 `--target-fingerprint`；未显式提供 `target_fingerprint` 时沿用 target 的 `__evalkit_fingerprint__`/`fingerprint` 协议，无显式协议时回退到 target ref digest，无法确定性指纹化时 fail-closed 抛 `SchemaError`。
 - 加载、digest 校验、metrics 校验或执行失败均 fail-closed：CLI 向 stderr 输出 JSON 错误并返回非零退出码。
@@ -748,6 +748,39 @@ python3 scripts/secrets-scan.py --range origin/master..HEAD
 - 本地复现 CI 的关键命令：`.venv/bin/python -m pytest -q evalkit/tests/`、`python3 scripts/check-docs-links.py --root . --check-ids AGENTS.md SPEC.md README.md docs`、`git diff --check`、`python3 scripts/secrets-scan.py --range origin/master..HEAD`、`python -m build --outdir evalkit/dist evalkit`。
 
 - 任务记录在 [docs/tasks/](tasks/)，验证证据在 [docs/evidence/](evidence/)。
-- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md) 与 [ADR-003](adr/ADR-003-fail-closed-hardening.md)。
+- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md)、[ADR-003](adr/ADR-003-fail-closed-hardening.md) 与 [ADR-006](adr/ADR-006-target-config-and-component-boundary.md)。
 - `evalkit/core/` 的纯净边界由 AST 契约门禁持续检查（禁止领域插件、Slurm 命令等业务依赖）。
 - 修改 core 契约、Manifest/Output schema 或插件输出契约前，请先阅读 [AGENTS.md](../AGENTS.md) 的锁定规则与 [SPEC.md](../SPEC.md)。
+
+### 11.2 升级、迁移与 target 配置语义
+
+#### 1.0.8 → 1.0.9 深路径 import 迁移
+
+- `call_target_builder` / `resolve_target` 自 1.0.8 起位于 `evalkit.core.targets`，并由 `evalkit` 与 `evalkit.core` 导出。旧代码 `from evalkit.core.runner import resolve_target, call_target_builder` 会抛 `ImportError`；请改为 `from evalkit import resolve_target, call_target_builder`、`from evalkit.core import ...` 或 `from evalkit.core.targets import ...`。
+- `resolve_component` 的规范位置为 `evalkit.core.registry`（`evalkit.core.registry.__all__` 导出）；`evalkit.core.runner.resolve_component` 保留为同一函数的兼容 re-export，现有深路径 import 不变。
+- 公共导入路径承诺为 `evalkit` 与 `evalkit.core`；完整版本历史见 [CHANGELOG](../CHANGELOG.md)。
+
+#### `@target(config=...)`：锁定配置 vs 运行时配置
+
+| 名称 | 来源 | 作用 |
+| --- | --- | --- |
+| 锁定配置（locked config） | `@target(..., config=...)` | 仅写入组件 metadata 并参与 `ArtifactRef.digest`，用于区分同源码不同锁定配置；不会传给工厂 |
+| 运行时配置（runtime config） | CLI `--config`、`run_benchmark(target_config=...)`、`resolve_target(config=...)` | 构造 target 时传给工厂（仅当工厂签名接受 `config` 或 `**kwargs`）；不改变 `@target` 组件 digest |
+
+- 两种配置不会自动合并或互相覆盖；工厂只接收运行时配置，未提供时为 `None`。
+- 工厂签名协议：仅当存在名为 `config` 的参数（位置、仅位置或 keyword-only）或 `**kwargs` 时接收运行时配置；其他名称的位置参数不会被填入 config。存在无法满足的必需参数时 fail-closed 抛 `SchemaError`；无参数或仅含可选（非 `config`）参数的工厂按默认值调用。
+- 建议：影响执行结果的开关放运行时配置；需要锁定组件身份的参数放 `@target(config=...)`，并在工厂默认值或实现中保持一致。
+
+#### CLI target 解析优先级矩阵
+
+| 场景 | 结果 |
+| --- | --- |
+| Benchmark 声明锁定 `target` ref | 使用声明 ref；同时传 `--target`/`--target-version` 抛 `CliError` |
+| 显式 `--target`（可带 `--target-version`） | 按 id（和版本）解析组件；缺失或版本不存在抛 `CliError` |
+| 无 `--plugin` 且无 `--target-version`，脚本命名空间含 legacy `target`/`TARGET`/`build_target`/`make_target` | 优先使用 legacy target（`manifest.target = null`） |
+| `@target` 组件选择（`--plugin` 前缀过滤，或无 `--plugin` 时脚本注册组件优先） | 唯一候选自动选择；多个候选且无显式 `--target` 抛 `Ambiguous target component` |
+| 指定 `--target-version` | 跳过 legacy，仅在匹配版本的 `@target` 组件中选择；无匹配抛 `CliError` |
+| 指定 `--plugin` 但无匹配组件且存在 legacy 命名空间 target | 回退 legacy target；否则抛 `No target component found` |
+| 无任何 target 来源 | 返回 `None`（由使用 target 的 test 决定后续行为） |
+
+对应契约测试：`evalkit/tests/contract/test_cli_target_resolution_matrix.py` 与 `evalkit/tests/e2e/test_target_plugin_cli_e2e.py`。

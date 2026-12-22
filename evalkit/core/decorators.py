@@ -168,10 +168,13 @@ def target(
 ) -> Callable[[F], F]:
     """Register a target adapter factory as a locked component.
 
-    The decorated callable is invoked with the CLI/run config (when its
-    signature accepts it) to construct the runtime target object passed to
-    tests. The factory source and optional config are covered by the
-    ArtifactRef digest.
+    The decorated callable is invoked with the *runtime* config from CLI
+    ``--config`` / ``run_benchmark(target_config=...)`` (when its signature
+    declares a parameter named ``config`` or ``**kwargs``) to construct the
+    runtime target object passed to tests. The decorator ``config=`` is
+    locked-component metadata only: it is folded into the ArtifactRef digest
+    to distinguish locked configurations and is never merged into the runtime
+    config. Factory source and ``config=`` are covered by the digest.
     """
 
     def decorator(func: F) -> F:

@@ -221,6 +221,26 @@ def test_cli_entry_point_target_benchmark_and_verify_without_script(
     assert verified["status"] == "ok"
     assert verified["manifest"]["target"]["artifact_id"] == "upc_plugin_target"
 
+    conflict = _run_cli(
+        [
+            "run",
+            "--benchmark",
+            str(benchmark_path),
+            "--plugin",
+            "upc",
+            "--target",
+            "upc_plugin_target",
+            "--output-dir",
+            str(runs),
+            "--run-id",
+            "upc-bench-conflict",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert conflict.returncode != 0
+    assert "cannot override" in json.loads(conflict.stderr)["error"]["message"]
+
     without_plugin_env = dict(env)
     without_plugin_env["PYTHONPATH"] = os.environ.get("PYTHONPATH", "")
     unresolved = _run_cli(

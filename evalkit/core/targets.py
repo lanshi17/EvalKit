@@ -7,15 +7,20 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .errors import SchemaError
-from .registry import ComponentRecord, ComponentRegistry
-from .runner import resolve_component
+from .registry import ComponentRecord, ComponentRegistry, resolve_component
 
 
 def call_target_builder(
     builder: Callable[..., Any],
     config: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Invoke a target factory with optional ``config`` when accepted."""
+    """Invoke a target factory, forwarding runtime ``config`` only when accepted.
+
+    A factory accepts runtime config through a parameter named ``config``
+    (positional-only, positional-or-keyword, or keyword-only) or ``**kwargs``.
+    Parameters with other names are never filled with config; required
+    parameters that cannot be satisfied raise ``SchemaError``.
+    """
     if not callable(builder):
         raise SchemaError(
             f"Target component must be a callable factory, got {type(builder).__name__}"
@@ -24,26 +29,42 @@ def call_target_builder(
         parameters = list(inspect.signature(builder).parameters.values())
     except (TypeError, ValueError):
         return builder()
-    accepts_positional = any(
-        parameter.kind
+    config_param = next(
+        (parameter for parameter in parameters if parameter.name == "config"),
+        None,
+    )
+    if config_param is not None and (
+        config_param.kind
         in (
             inspect.Parameter.POSITIONAL_ONLY,
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
         )
-        for parameter in parameters
-    )
-    if accepts_positional:
-        return builder(config)
-    accepts_config_kw = any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD
-        or (
-            parameter.kind == inspect.Parameter.KEYWORD_ONLY
-            and parameter.name == "config"
-        )
-        for parameter in parameters
-    )
-    if accepts_config_kw:
+    ):
+        if config_param.kind is inspect.Parameter.POSITIONAL_ONLY:
+            return builder(config)
         return builder(config=config)
+    if any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    ):
+        return builder(config=config)
+    required = [
+        parameter
+        for parameter in parameters
+        if parameter.default is inspect.Parameter.empty
+        and parameter.kind
+        not in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        )
+    ]
+    if required:
+        names = ", ".join(parameter.name for parameter in required)
+        raise SchemaError(
+            "Target factory must accept runtime config via a parameter named "
+            f"'config' or **kwargs; unsupported required parameter(s): {names}"
+        )
     return builder()
 
 

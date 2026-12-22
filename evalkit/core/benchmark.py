@@ -14,8 +14,7 @@ from .contracts import ArtifactRef, SCHEMA_VERSION
 from .errors import SchemaError
 from .ledger import EvalRunResult, eval_run
 from .report import _normalize_aggregator
-from .registry import ComponentRegistry, default_registry
-from .runner import resolve_component
+from .registry import ComponentRegistry, default_registry, resolve_component
 from .targets import call_target_builder
 
 BenchmarkFormat = Literal["auto", "yaml", "json"]
