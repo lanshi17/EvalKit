@@ -1,12 +1,15 @@
 """Project template written by ``evalkit init``.
 
 The generated project keeps data, target, runtime and scoring concerns in
-separate YAML documents so each can evolve independently.
+separate YAML documents and puts the example EvalKit plugin code under a
+``src/`` package, with a project test and packaging metadata.
 """
 
 from __future__ import annotations
 
 import json
+import keyword
+import re
 from dataclasses import dataclass
 
 
@@ -23,8 +26,26 @@ def _yaml_scalar(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _project_slug(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower()
+    return slug or "evalkit-project"
+
+
+def _package_name(slug: str) -> str:
+    package = slug.replace("-", "_") or "evalkit_project"
+    if not (package[0].isalpha() or package[0] == "_"):
+        package = f"project_{package}"
+    if keyword.iskeyword(package):
+        package = f"{package}_project"
+    return package
+
+
 def project_template(name: str) -> tuple[TemplateFile, ...]:
     """Return the full starter project for a project named ``name``."""
+
+    slug = _project_slug(name)
+    package = _package_name(slug)
+    plugin = package
 
     manifest = f"""\
 # EvalKit project manifest.
@@ -37,8 +58,10 @@ schema_version: "1.0.0"
 name: {_yaml_scalar(name)}
 benchmark_id: example
 mode: e2e
-script: plugins/example.py
-test: example_test
+plugin: {_yaml_scalar(plugin)}
+script: src/{package}/example.py
+test: {plugin}_test
+test_version: "1.0.0"
 
 data: configs/data.yaml
 target: configs/target.yaml
@@ -46,18 +69,18 @@ runtime: configs/runtime.yaml
 scoring: configs/scoring.yaml
 """
 
-    data = """\
+    data = f"""\
 # Data concern: what is evaluated.
-dataset: example_dataset
+dataset: {plugin}_dataset
 version: "1.0.0"
 config:
-  samples_file: data/samples.jsonl
+  samples_file: datasets/processed/samples.jsonl
 resources: []
 """
 
-    target = """\
+    target = f"""\
 # Target concern: the model/adapter under evaluation.
-target: example_target
+target: {plugin}_target
 version: "1.0.0"
 config:
   prefix: "echo: "
@@ -75,17 +98,17 @@ seeds: [42]
 output_dir: .evalkit/runs
 """
 
-    scoring = """\
+    scoring = f"""\
 # Scoring concern: how predictions are judged.
-evaluator: example_evaluator
+evaluator: {plugin}_evaluator
 evaluator_version: "1.0.0"
-metrics: [exact_match]
+metrics: [{plugin}_exact_match]
 aggregator: null
 aggregator_version: null
 judge_config: null
 """
 
-    plugin = '''\
+    example = '''\
 """Example EvalKit plugin: dataset, target, test, metric and evaluator."""
 
 from __future__ import annotations
@@ -95,13 +118,15 @@ from pathlib import Path
 
 from evalkit.core import dataset, evaluator, metric, target, test
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 
 
-@dataset("example_dataset", version="1.0.0")
+@dataset("@@PLUGIN@@_dataset", version="1.0.0")
 def load_samples(config=None):
     """Load JSONL samples; ``config`` comes from configs/data.yaml."""
-    relative = (config or {}).get("samples_file", "data/samples.jsonl")
+    relative = (config or {}).get(
+        "samples_file", "datasets/processed/samples.jsonl"
+    )
     path = ROOT / relative
     samples = []
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -110,7 +135,7 @@ def load_samples(config=None):
     return samples
 
 
-@target("example_target", version="1.0.0")
+@target("@@PLUGIN@@_target", version="1.0.0")
 def build_target(config=None):
     """Build the model adapter; ``config`` comes from configs/target.yaml."""
     prefix = (config or {}).get("prefix", "")
@@ -122,14 +147,14 @@ def build_target(config=None):
     return EchoTarget()
 
 
-@test("example_test", version="1.0.0")
+@test("@@PLUGIN@@_test", version="1.0.0")
 def run_test(sample, target):
     """Turn one sample into a prediction through the target."""
     prediction = target.predict(sample)
     return {"answer": prediction["answer"]}
 
 
-@metric("exact_match", version="1.0.0")
+@metric("@@PLUGIN@@_exact_match", version="1.0.0")
 def exact_match(record):
     """Compare the prediction with the sample reference."""
     expected = (record.reference or {}).get("answer")
@@ -137,15 +162,110 @@ def exact_match(record):
     return {"score": 1.0 if expected == actual else 0.0}
 
 
-@evaluator("example_evaluator", version="1.0.0", metrics=[exact_match])
+@evaluator("@@PLUGIN@@_evaluator", version="1.0.0", metrics=[exact_match])
 def evaluate(record):
     return [exact_match(record)]
-'''
+'''.replace("@@PLUGIN@@", plugin)
+
+    package_init = '''\
+"""EvalKit component plugin package for @@PLUGIN@@."""
+
+from __future__ import annotations
+
+from evalkit.core import (
+    ComponentRecord,
+    ComponentRegistry,
+    default_registry,
+    register_builtin_target_test,
+    register_components as _register_components,
+)
+
+from . import example
+
+
+def register_components(
+    registry: ComponentRegistry | None = None,
+) -> list[ComponentRecord]:
+    active = registry if registry is not None else default_registry
+    register_builtin_target_test(active)
+    return _register_components(active, example)
+
+
+__all__ = ["register_components"]
+'''.replace("@@PLUGIN@@", plugin)
 
     samples = """\
 {"sample_id": "sample-1", "input": {"question": "ping"}, "reference": {"answer": "echo: ping"}}
 {"sample_id": "sample-2", "input": {"question": "hello"}, "reference": {"answer": "echo: hello"}}
 """
+
+    pyproject = f"""\
+# Evaluation project metadata generated by `evalkit init`.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = {json.dumps(slug, ensure_ascii=False)}
+version = "0.1.0"
+description = {json.dumps(f"EvalKit evaluation project {name}", ensure_ascii=False)}
+requires-python = ">=3.11"
+dependencies = ["evalkit-core>=1.2.1,<2"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.entry-points."evalkit.components"]
+{plugin} = "{package}:register_components"
+
+[tool.setuptools]
+package-dir = {{"" = "src"}}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+"""
+
+    project_test = '''\
+"""Starter smoke tests for the generated EvalKit project."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from evalkit.core import ComponentRegistry, load_project
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_project_manifest_and_data_load() -> None:
+    project = load_project(ROOT / "evalkit.yaml")
+
+    assert project.name == @@NAME@@
+    assert project.plugin == "@@PLUGIN@@"
+    assert project.script == "src/@@PACKAGE@@/example.py"
+    assert project.data.dataset == "@@PLUGIN@@_dataset"
+    assert project.target.target == "@@PLUGIN@@_target"
+    assert project.scoring.evaluator == "@@PLUGIN@@_evaluator"
+    assert (ROOT / project.data.config["samples_file"]).is_file()
+
+
+def test_plugin_registers_components() -> None:
+    from @@PACKAGE@@ import register_components
+
+    registry = ComponentRegistry()
+    records = register_components(registry)
+    kinds = {record.kind for record in records}
+    assert {"dataset", "target", "test", "metric", "evaluator"}.issubset(kinds)
+'''
+    project_test = (
+        project_test.replace("@@NAME@@", json.dumps(name, ensure_ascii=False))
+        .replace("@@PLUGIN@@", plugin)
+        .replace("@@PACKAGE@@", package)
+    )
 
     readme = f"""\
 # {name}
@@ -154,19 +274,44 @@ Starter project generated by `evalkit init`.
 
 ## Layout
 
-| Path | Concern |
-| --- | --- |
-| `evalkit.yaml` | Project manifest; points at one file per concern. |
-| `configs/data.yaml` | Dataset component, dataset runtime config, locked resources. |
-| `configs/target.yaml` | Target/model adapter and its runtime config. |
-| `configs/runtime.yaml` | Runner, concurrency, timeout, retries, seeds, output directory. |
-| `configs/scoring.yaml` | Evaluator, metrics, aggregator, judge config. |
-| `plugins/example.py` | Example components registered by the CLI script loader. |
-| `data/samples.jsonl` | Example input samples. |
+```text
+{slug}/
+├── pyproject.toml
+├── evalkit.yaml
+├── README.md
+├── .gitignore
+├── configs/
+│   ├── data.yaml
+│   ├── target.yaml
+│   ├── runtime.yaml
+│   └── scoring.yaml
+├── src/{package}/
+│   ├── __init__.py
+│   └── example.py
+├── datasets/
+│   ├── raw/
+│   ├── processed/
+│   │   └── samples.jsonl
+│   ├── golden/
+│   └── manifests/
+├── reports/
+│   ├── templates/
+│   └── .gitkeep
+├── outputs/
+│   └── .gitkeep
+├── docs/
+│   └── index.md
+├── scripts/
+│   └── README.md
+└── tests/
+    └── test_project.py
+```
 
-Each concern is a separate document and a separate model, so changing the
-runner does not touch scoring, and changing the dataset does not touch the
-target configuration.
+`evalkit.yaml` keeps data, target, runtime and scoring in separate documents so
+each concern can evolve independently. `src/{package}/` is the project-local
+EvalKit plugin package, registered under the `evalkit.components` entry point
+(`{plugin} = {package}:register_components`); `evalkit.yaml` also points at
+`src/{package}/example.py` so the project runs before it is installed.
 
 ## Run
 
@@ -183,24 +328,67 @@ evalkit run --project evalkit.yaml --seeds 1 2 --runtime mp --concurrency 2
 `--config '{{"key": "value"}}'` overrides both dataset and target runtime
 config for a single run; edit `configs/data.yaml` and `configs/target.yaml`
 to keep the two concerns separate.
+
+## Test
+
+```bash
+python -m pytest -q
+```
+
+The generated tests verify that `evalkit.yaml` loads, sample data exists, and
+the plugin package registers its dataset, target, test, metric, and evaluator.
 """
 
     gitignore = """\
 .evalkit/
+.venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+outputs/*
+!outputs/.gitkeep
+"""
+
+    docs_index = """\
+# Project documentation
+
+Document evaluation methodology, metric definitions, and dataset versions here.
+The EvalKit project manifest is `evalkit.yaml`; concern documents live under
+`configs/`.
+"""
+
+    scripts_readme = """\
+# Scripts
+
+Project-specific data preparation, dataset validation, and reporting helpers
+live here. Evaluation execution and scoring stay in EvalKit CLI/Report and the
+components under `src/`.
 """
 
     return (
+        TemplateFile("pyproject.toml", pyproject),
         TemplateFile("evalkit.yaml", manifest),
+        TemplateFile("README.md", readme),
+        TemplateFile(".gitignore", gitignore),
         TemplateFile("configs/data.yaml", data),
         TemplateFile("configs/target.yaml", target),
         TemplateFile("configs/runtime.yaml", runtime),
         TemplateFile("configs/scoring.yaml", scoring),
-        TemplateFile("plugins/example.py", plugin),
-        TemplateFile("data/samples.jsonl", samples),
-        TemplateFile("README.md", readme),
-        TemplateFile(".gitignore", gitignore),
+        TemplateFile(f"src/{package}/__init__.py", package_init),
+        TemplateFile(f"src/{package}/example.py", example),
+        TemplateFile("datasets/raw/.gitkeep", ""),
+        TemplateFile("datasets/processed/samples.jsonl", samples),
+        TemplateFile("datasets/golden/.gitkeep", ""),
+        TemplateFile("datasets/manifests/.gitkeep", ""),
+        TemplateFile("reports/.gitkeep", ""),
+        TemplateFile("reports/templates/.gitkeep", ""),
+        TemplateFile("outputs/.gitkeep", ""),
+        TemplateFile("docs/index.md", docs_index),
+        TemplateFile("scripts/README.md", scripts_readme),
+        TemplateFile("tests/test_project.py", project_test),
     )
 
 

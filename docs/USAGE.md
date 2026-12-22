@@ -194,7 +194,7 @@ seeds: [42, 2026]
 
 ### 2.3 项目初始化：`evalkit init` 与解耦配置
 
-`evalkit init` 生成一个可直接运行的起始项目：
+`evalkit init` 生成一个可直接运行的起始项目（配置文档 + `src` 插件包 + 测试）：
 
 ```bash
 .venv/bin/evalkit init my-eval --name my-eval
@@ -202,15 +202,56 @@ cd my-eval
 ../.venv/bin/evalkit run --project evalkit.yaml
 ```
 
+生成的项目骨架：
+
+```text
+<project>/
+├── pyproject.toml               # 项目名、evalkit-core 依赖、src 包、pytest 配置
+├── evalkit.yaml                 # EvalKit 项目清单
+├── README.md
+├── .gitignore
+├── configs/
+│   ├── data.yaml
+│   ├── target.yaml
+│   ├── runtime.yaml
+│   └── scoring.yaml
+├── src/<package>/
+│   ├── __init__.py              # register_components entry point
+│   └── example.py               # 示例 dataset/target/test/metric/evaluator
+├── datasets/
+│   ├── raw/
+│   ├── processed/
+│   │   └── samples.jsonl
+│   ├── golden/
+│   └── manifests/
+├── reports/
+│   ├── templates/
+│   └── .gitkeep
+├── outputs/
+│   └── .gitkeep
+├── docs/
+│   └── index.md
+├── scripts/
+│   └── README.md
+└── tests/
+    └── test_project.py          # 生成项目自带的冒烟测试
+```
+
 生成的文件把评测关注点拆成独立的配置文档与配置模型（各 section 默认位于项目的 configs 目录）：
 
 | 文件 | 关注点 | 字段 |
 | --- | --- | --- |
-| `evalkit.yaml` | 项目清单 | `name`、`benchmark_id`、`mode`、`script`/`plugin`、`test`，以及 `data`/`target`/`runtime`/`scoring` 各自的路径或内联映射 |
-| `data.yaml` | 数据 | `dataset`（可选 `version`）、`config`、`resources`（`ResourceRef` 列表） |
-| `target.yaml` | 模型/目标 | `target`（可选 `version`）、`config`、`fingerprint` |
-| `runtime.yaml` | 运行时 | `runtime`（`local`/`mp`）、`concurrency`、`timeout_s`、`max_retries`、`retry_backoff_s`、`seeds`、`output_dir` |
-| `scoring.yaml` | 评分 | `evaluator`（可选 `evaluator_version`）、`metrics`、`aggregator`（可选 version）、`judge_config` |
+| `<project>/pyproject.toml` | 项目元数据 | 规范化项目名、`evalkit-core>=1.2.1,<2` 依赖、`src` 包布局、`evalkit.components` entry point、pytest `pythonpath`/`testpaths` |
+| `<project>/evalkit.yaml` | 项目清单 | `name`、`benchmark_id`、`mode`、`plugin`/`script`/`test`，以及 `data`/`target`/`runtime`/`scoring` 各自的路径或内联映射 |
+| `<project>/configs/data.yaml` | 数据 | `dataset`（可选 `version`）、`config`、`resources`（`ResourceRef` 列表） |
+| `<project>/configs/target.yaml` | 模型/目标 | `target`（可选 `version`）、`config`、`fingerprint` |
+| `<project>/configs/runtime.yaml` | 运行时 | `runtime`（`local`/`mp`）、`concurrency`、`timeout_s`、`max_retries`、`retry_backoff_s`、`seeds`、`output_dir` |
+| `<project>/configs/scoring.yaml` | 评分 | `evaluator`（可选 `evaluator_version`）、`metrics`、`aggregator`（可选 version）、`judge_config` |
+| `<project>/src/<package>/` | 自定义插件包 | `__init__.py` 的 `register_components` 与 `example.py` 的示例 dataset/target/test/metric/evaluator |
+| `<project>/datasets/{raw,processed,golden,manifests}/` | 数据目录 | `<project>/datasets/processed/samples.jsonl` 为两条可直接运行的 JSONL 样本；其余目录含 `.gitkeep` 占位 |
+| `<project>/reports/`、`<project>/outputs/` | 报告与产物 | `<project>/reports/templates/` 与 `<project>/outputs/.gitkeep` 占位；`<project>/outputs/*` 默认忽略 |
+| `<project>/docs/index.md`、`<project>/scripts/README.md` | 文档与脚本 | 评估方法/指标文档与数据准备/报告辅助脚本入口 |
+| `<project>/tests/test_project.py` | 项目测试 | 校验 `evalkit.yaml` 可加载、示例数据存在且插件包可注册组件 |
 
 每个 section 既可写成文件路径，也可直接内联为 YAML mapping。Python 侧对应 `evalkit.core.project` 的 `ProjectConfig`、`DataSection`、`TargetSection`、`RuntimeSection`、`ScoringSection`；`load_project(path)` 解析清单并按关注点分别校验，未知字段、缺失文件、重复 seed 或重复 `resource_id` 均 fail-closed 抛 `SchemaError`。
 
@@ -222,7 +263,7 @@ cd my-eval
 - `runtime.yaml` 的值仅在对应 CLI 参数缺省时生效；`--seeds`/`--seed`、`--runtime`、`--concurrency`、`--timeout-s`、`--max-retries`、`--retry-backoff-s`、`--output-dir`、`--judge-config`、`--target-fingerprint` 均可覆盖项目值。
 - `script` 与相对 `output_dir` 相对项目清单所在目录解析，因此可从任意 cwd 执行 `--project /path/to/evalkit.yaml`。
 
-重复执行 `evalkit init` 默认拒绝覆盖已存在文件；`--force` 显式覆盖。生成的 `example.py`（plugins 目录）展示 dataset、target、test、metric 与 evaluator 的最小实现，`samples.jsonl`（data 目录）为示例输入。
+重复执行 `evalkit init` 默认拒绝覆盖已存在文件；`--force` 显式覆盖。生成的 `src/<package>/example.py` 展示 dataset、target、test、metric 与 evaluator 的最小实现，`<project>/datasets/processed/samples.jsonl` 为示例输入；`pyproject.toml` 注册 `evalkit.components` entry point，`evalkit.yaml` 同时通过 `script` 指向 `src/<package>/example.py` 以便安装前即可运行。在项目目录执行 `python -m pytest -q` 可运行自动生成的冒烟测试。
 
 ## 3. 用 CLI 跑通一个 IE 示例
 
@@ -819,7 +860,7 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
-| `evalkit init` | `[path]`, `--name`, `--force` | 生成解耦的项目清单、`configs/{data,target,runtime,scoring}.yaml`、示例插件与数据；默认拒绝覆盖已存在文件 |
+| `evalkit init` | `[path]`, `--name`, `--force` | 生成项目清单、解耦的 `configs/{data,target,runtime,scoring}.yaml`、`pyproject.toml`、`src/<package>/` 插件包、`<project>/datasets/{raw,processed,golden,manifests}`、`<project>/reports/`、`<project>/outputs/`、`<project>/docs/index.md`、`<project>/scripts/README.md` 与 `<project>/tests/test_project.py`；默认拒绝覆盖已存在文件 |
 | `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--project`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--resource-base-dir`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；`--project` 从解耦配置加载默认值（与 `--benchmark` 互斥）；target 可由插件/Benchmark ref/脚本解析；`--config` 作为 dataset/target 运行时配置覆盖声明值；`--resource-base-dir` 指定锁定资源基准目录；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出 |
 | `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--summary-only`, `--allow-metric-errors`, `--output-dir` | 零推理重评分并写入新 run/Report |
 | `evalkit compare` | `run_ids...`, `--strict-lock`, `--script`, `--config`, `--aggregator`/`--aggregator-version`, `--output-dir` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation` |

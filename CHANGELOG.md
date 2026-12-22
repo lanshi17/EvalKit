@@ -4,6 +4,20 @@ All notable changes to `evalkit-core` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.2] - 2026-12-22
+
+### Added
+
+- `evalkit init [path]` now scaffolds a lean `src`-layout project:
+  `pyproject.toml` (project metadata, `evalkit-core>=1.2.1,<2` dependency,
+  `evalkit.components` entry point, pytest config), `evalkit.yaml` and
+  decoupled `configs/{data,target,runtime,scoring}.yaml`, a `src/<package>/`
+  plugin package (`register_components` + `example.py`), compatible
+  `datasets/{raw,processed,golden,manifests}` directories with sample data,
+  `reports/`, `outputs/`, `docs/index.md`, `scripts/README.md`,
+  `tests/test_project.py`, README and `.gitignore`; existing files are
+  protected unless `--force` is passed.
+
 ## [1.2.1] - 2026-12-22
 
 ### Added
