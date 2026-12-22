@@ -71,7 +71,7 @@ All commands write runs under `.evalkit/runs` by default (`--output-dir` to over
 
 ## Status
 
-V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3), CI/release automation (TASK-011), locked target component plugins plus CLI timeout verification (TASK-012), PyPI documentation URL metadata (TASK-013), and PyPI package-description docs link (TASK-014, `evalkit-core` 1.0.7): **78 tests passing** across PR-1 to PR-5, V1 completion, V1.1 hardening, V1.2 integrity/seed, CI governance, target plugin, and release metadata suites. GitHub Actions CI/release workflows are configured (type/lint tooling remains unconfigured). Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
+V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3), CI/release automation (TASK-011), locked target component plugins plus CLI timeout verification (TASK-012), PyPI documentation URL metadata (TASK-013), PyPI package-description docs link (TASK-014), and target helper boundary cleanup (TASK-015, `evalkit-core` 1.0.8): **79 tests passing** across PR-1 to PR-5, V1 completion, V1.1 hardening, V1.2 integrity/seed, CI governance, target plugin, release metadata, and boundary suites. GitHub Actions CI/release workflows are configured (type/lint tooling remains unconfigured). Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
 
 ## CI & Release
 

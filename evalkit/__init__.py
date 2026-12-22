@@ -28,6 +28,7 @@ from .core import (
     SchemaError,
     VersionLockError,
     call_with_seed,
+    call_target_builder,
     current_seed_context,
     derive_sample_seed,
     aggregator,
@@ -49,7 +50,7 @@ from .core import (
     target_consumes_seed,
 )
 
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 
 __all__ = [
     "ArtifactNotFoundError",
@@ -80,6 +81,7 @@ __all__ = [
     "VersionLockError",
     "aggregator",
     "build_report",
+    "call_target_builder",
     "call_with_seed",
     "compare",
     "current_seed_context",

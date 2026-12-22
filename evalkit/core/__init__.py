@@ -50,14 +50,13 @@ from .runner import (
     MultiprocessingRunner,
     Runner,
     RunnerName,
-    call_target_builder,
     call_with_seed,
     current_seed_context,
     derive_sample_seed,
-    resolve_target,
     test_consumes_seed,
     target_consumes_seed,
 )
+from .targets import call_target_builder, resolve_target
 from .ledger import (
     ComparisonResult,
     EvalRunResult,

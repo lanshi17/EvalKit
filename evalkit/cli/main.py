@@ -337,6 +337,7 @@ def _resolve_cli_target(
     target_name = getattr(args, "target", None)
     target_version = getattr(args, "target_version", None)
     plugin = getattr(args, "plugin", None)
+    strict_lock = bool(getattr(args, "strict_lock", False))
     if target_name is not None:
         record = _select_target_record(args, registry, script_components)
         if record is None:
@@ -344,12 +345,15 @@ def _resolve_cli_target(
         target, resolved = resolve_target(
             record,
             registry=registry,
-            strict_lock=bool(getattr(args, "strict_lock", False)),
+            strict_lock=strict_lock,
             config=config,
         )
         return target, resolved.ref
+    legacy = None
+    legacy_checked = False
     if plugin is None and target_version is None:
         legacy = _target_from_namespace(namespace, config)
+        legacy_checked = True
         if legacy is not None:
             return legacy, None
     record = _select_target_record(args, registry, script_components)
@@ -357,24 +361,21 @@ def _resolve_cli_target(
         target, resolved = resolve_target(
             record,
             registry=registry,
-            strict_lock=bool(getattr(args, "strict_lock", False)),
+            strict_lock=strict_lock,
             config=config,
         )
         return target, resolved.ref
-    if plugin is not None or target_version is not None:
-        if plugin is not None:
+    if plugin is not None or target_version is None:
+        if not legacy_checked:
             legacy = _target_from_namespace(namespace, config)
-            if legacy is not None:
-                return legacy, None
+        if legacy is not None:
+            return legacy, None
+    if plugin is not None or target_version is not None:
         raise CliError(
             "No target component found"
             + (f" for plugin {plugin!r}" if plugin else "")
             + (f" at version {target_version!r}" if target_version else "")
         )
-    if target_version is None:
-        legacy = _target_from_namespace(namespace, config)
-        if legacy is not None:
-            return legacy, None
     return None, None
 
 

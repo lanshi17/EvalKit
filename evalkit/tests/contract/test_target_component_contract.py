@@ -27,6 +27,17 @@ from evalkit.core import (
 )
 
 
+def test_target_factory_helpers_have_clean_core_boundary_and_root_export() -> None:
+    import evalkit
+    import evalkit.core.runner as runner
+    import evalkit.core.targets as targets
+
+    assert evalkit.call_target_builder is targets.call_target_builder
+    assert evalkit.resolve_target is targets.resolve_target
+    assert not hasattr(runner, "call_target_builder")
+    assert not hasattr(runner, "resolve_target")
+
+
 def _ref(ref: ArtifactRef) -> dict[str, Any]:
     return ref.model_dump(mode="json")
 
