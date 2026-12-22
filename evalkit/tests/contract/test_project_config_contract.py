@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import yaml
 
+from evalkit.cli.init_templates import project_template
 from evalkit.core import (
     PROJECT_SCHEMA_VERSION,
     DataSection,
@@ -21,6 +22,66 @@ from evalkit.core import (
 )
 
 DIGEST = "sha256:" + "a" * 64
+
+
+def test_project_template_scaffolds_src_layout_and_tests() -> None:
+    files = {
+        item.path: item.content for item in project_template("My Eval Project")
+    }
+
+    assert set(files) == {
+        ".gitignore",
+        "README.md",
+        "configs/data.yaml",
+        "configs/runtime.yaml",
+        "configs/scoring.yaml",
+        "configs/target.yaml",
+        "datasets/golden/.gitkeep",
+        "datasets/manifests/.gitkeep",
+        "datasets/processed/samples.jsonl",
+        "datasets/raw/.gitkeep",
+        "docs/index.md",
+        "evalkit.yaml",
+        "outputs/.gitkeep",
+        "pyproject.toml",
+        "reports/.gitkeep",
+        "reports/templates/.gitkeep",
+        "scripts/README.md",
+        "src/my_eval_project/__init__.py",
+        "src/my_eval_project/example.py",
+        "tests/test_project.py",
+    }
+    assert 'name = "my-eval-project"' in files["pyproject.toml"]
+    assert (
+        'my_eval_project = "my_eval_project:register_components"'
+        in files["pyproject.toml"]
+    )
+    assert 'dependencies = ["evalkit-core>=1.2.1,<2"]' in files["pyproject.toml"]
+    assert 'package-dir = {"" = "src"}' in files["pyproject.toml"]
+    assert 'pythonpath = ["src"]' in files["pyproject.toml"]
+    assert 'testpaths = ["tests"]' in files["pyproject.toml"]
+    assert 'plugin: "my_eval_project"' in files["evalkit.yaml"]
+    assert "script: src/my_eval_project/example.py" in files["evalkit.yaml"]
+    assert "my_eval_project_dataset" in files["configs/data.yaml"]
+    assert (
+        "samples_file: datasets/processed/samples.jsonl"
+        in files["configs/data.yaml"]
+    )
+    assert "my_eval_project_target" in files["configs/target.yaml"]
+    assert "my_eval_project_evaluator" in files["configs/scoring.yaml"]
+    assert "def register_components" in files["src/my_eval_project/__init__.py"]
+    assert '@dataset("my_eval_project_dataset"' in files[
+        "src/my_eval_project/example.py"
+    ]
+    assert "def test_project_manifest_and_data_load" in files[
+        "tests/test_project.py"
+    ]
+    assert "def test_plugin_registers_components" in files[
+        "tests/test_project.py"
+    ]
+    assert "src/my_eval_project/" in files["README.md"]
+    assert "test_project.py" in files["README.md"]
+    assert ".pytest_cache/" in files[".gitignore"]
 
 
 def _write(path: Path, payload: Any) -> Path:

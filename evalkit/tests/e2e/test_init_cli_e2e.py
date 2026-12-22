@@ -17,9 +17,20 @@ EXPECTED_FILES = {
     "configs/runtime.yaml",
     "configs/scoring.yaml",
     "configs/target.yaml",
-    "data/samples.jsonl",
+    "datasets/golden/.gitkeep",
+    "datasets/manifests/.gitkeep",
+    "datasets/processed/samples.jsonl",
+    "datasets/raw/.gitkeep",
+    "docs/index.md",
     "evalkit.yaml",
-    "plugins/example.py",
+    "outputs/.gitkeep",
+    "pyproject.toml",
+    "reports/.gitkeep",
+    "reports/templates/.gitkeep",
+    "scripts/README.md",
+    "src/demo_eval/__init__.py",
+    "src/demo_eval/example.py",
+    "tests/test_project.py",
 }
 
 
@@ -61,6 +72,26 @@ def test_init_creates_decoupled_project_and_runs(tmp_path: Path) -> None:
     for relative in EXPECTED_FILES:
         assert (project_dir / relative).is_file(), relative
 
+    pyproject = (project_dir / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'name = "demo-eval"' in pyproject
+    assert 'dependencies = ["evalkit-core>=1.2.1,<2"]' in pyproject
+    assert 'demo_eval = "demo_eval:register_components"' in pyproject
+    assert 'package-dir = {"" = "src"}' in pyproject
+    assert 'pythonpath = ["src"]' in pyproject
+
+    scaffolded_tests = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+        cwd=str(project_dir),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+        env=os.environ.copy(),
+    )
+    assert scaffolded_tests.returncode == 0, (
+        scaffolded_tests.stdout + scaffolded_tests.stderr
+    )
+
     executed = _run_cli(
         [
             "run",
@@ -79,8 +110,9 @@ def test_init_creates_decoupled_project_and_runs(tmp_path: Path) -> None:
     manifest = run_payload["manifest"]
     assert manifest["benchmark_id"] == "example"
     assert manifest["seed"] == 42
+    assert manifest["target"]["artifact_id"] == "demo_eval_target"
     assert manifest["dataset_config"] == {
-        "samples_file": "data/samples.jsonl"
+        "samples_file": "datasets/processed/samples.jsonl"
     }
     assert manifest["target_config"] == {"prefix": "echo: "}
     assert (project_dir / ".evalkit" / "runs").is_dir()
