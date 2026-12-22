@@ -192,6 +192,38 @@ seeds: [42, 2026]
 - 加载、digest 校验、metrics 校验或执行失败均 fail-closed：CLI 向 stderr 输出 JSON 错误并返回非零退出码。
 - Python 等价入口为 `load_benchmark(path)` + `run_benchmark(spec, target=..., ledger=..., registry=...)`。
 
+### 2.3 项目初始化：`evalkit init` 与解耦配置
+
+`evalkit init` 生成一个可直接运行的起始项目：
+
+```bash
+.venv/bin/evalkit init my-eval --name my-eval
+cd my-eval
+../.venv/bin/evalkit run --project evalkit.yaml
+```
+
+生成的文件把评测关注点拆成独立的配置文档与配置模型（各 section 默认位于项目的 configs 目录）：
+
+| 文件 | 关注点 | 字段 |
+| --- | --- | --- |
+| `evalkit.yaml` | 项目清单 | `name`、`benchmark_id`、`mode`、`script`/`plugin`、`test`，以及 `data`/`target`/`runtime`/`scoring` 各自的路径或内联映射 |
+| `data.yaml` | 数据 | `dataset`（可选 `version`）、`config`、`resources`（`ResourceRef` 列表） |
+| `target.yaml` | 模型/目标 | `target`（可选 `version`）、`config`、`fingerprint` |
+| `runtime.yaml` | 运行时 | `runtime`（`local`/`mp`）、`concurrency`、`timeout_s`、`max_retries`、`retry_backoff_s`、`seeds`、`output_dir` |
+| `scoring.yaml` | 评分 | `evaluator`（可选 `evaluator_version`）、`metrics`、`aggregator`（可选 version）、`judge_config` |
+
+每个 section 既可写成文件路径，也可直接内联为 YAML mapping。Python 侧对应 `evalkit.core.project` 的 `ProjectConfig`、`DataSection`、`TargetSection`、`RuntimeSection`、`ScoringSection`；`load_project(path)` 解析清单并按关注点分别校验，未知字段、缺失文件、重复 seed 或重复 `resource_id` 均 fail-closed 抛 `SchemaError`。
+
+`evalkit run --project evalkit.yaml` 的合并语义：
+
+- `--project` 与 `--benchmark` 互斥。
+- 项目中的 `script`/`plugin`/`test`/`dataset`/`target`/`evaluator`/`aggregator` 作为默认值；显式 CLI 参数优先。
+- `data.config` 只传给 dataset 工厂，`target.config` 只传给 target 工厂；CLI `--config` 是两者的共享覆盖（同时注入脚本 `CONFIG` 与 `EVALKIT_CLI_CONFIG`）。
+- `runtime.yaml` 的值仅在对应 CLI 参数缺省时生效；`--seeds`/`--seed`、`--runtime`、`--concurrency`、`--timeout-s`、`--max-retries`、`--retry-backoff-s`、`--output-dir`、`--judge-config`、`--target-fingerprint` 均可覆盖项目值。
+- `script` 与相对 `output_dir` 相对项目清单所在目录解析，因此可从任意 cwd 执行 `--project /path/to/evalkit.yaml`。
+
+重复执行 `evalkit init` 默认拒绝覆盖已存在文件；`--force` 显式覆盖。生成的 `example.py`（plugins 目录）展示 dataset、target、test、metric 与 evaluator 的最小实现，`samples.jsonl`（data 目录）为示例输入。
+
 ## 3. 用 CLI 跑通一个 IE 示例
 
 保存为 `my_ie_script.py`：
@@ -787,7 +819,8 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
-| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--resource-base-dir`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；target 可由插件/Benchmark ref/脚本解析；`--config` 作为 dataset/target 运行时配置覆盖 Benchmark 声明；`--resource-base-dir` 指定锁定资源基准目录；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出 |
+| `evalkit init` | `[path]`, `--name`, `--force` | 生成解耦的项目清单、`configs/{data,target,runtime,scoring}.yaml`、示例插件与数据；默认拒绝覆盖已存在文件 |
+| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--project`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--resource-base-dir`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；`--project` 从解耦配置加载默认值（与 `--benchmark` 互斥）；target 可由插件/Benchmark ref/脚本解析；`--config` 作为 dataset/target 运行时配置覆盖声明值；`--resource-base-dir` 指定锁定资源基准目录；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出 |
 | `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--summary-only`, `--allow-metric-errors`, `--output-dir` | 零推理重评分并写入新 run/Report |
 | `evalkit compare` | `run_ids...`, `--strict-lock`, `--script`, `--config`, `--aggregator`/`--aggregator-version`, `--output-dir` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation` |
 | `evalkit verify` | `run_id`, `--script`, `--config`, `--strict-lock`, `--allow-unresolved`, `--allow-metric-errors`, `--allow-missing-integrity`, `--resource-base-dir`, `--output-dir` | 始终执行严格校验（接受显式 `--strict-lock`）：Manifest/ArtifactRef/样本指纹/组件解析/文件完整性/锁定资源摘要；通常需 `--script`/插件定义，离线核验用 `--allow-unresolved`；缺失/不可读 `integrity.json` 默认返回非零，显式 `--allow-missing-integrity` 降级告警并输出 `integrity_checked: false` |
@@ -795,7 +828,7 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 | `evalkit validate` | `--benchmark`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 解析全部 refs/digests 与 resources，仅求值 dataset（`--config` 覆盖 runtime dataset config）报告样本数与内容摘要，不执行 target |
 | `evalkit components` | `list|describe [ID]`, `--kind`, `--version`, `--plugin`, `--script`, `--config` | 枚举/描述 registry 组件（含自动注册的内置 `target_predict`） |
 
-`--output-dir` 默认 `.evalkit/runs`。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
+`--output-dir` 默认 `.evalkit/runs`；`--project` 模式下默认取 `runtime.yaml` 的 `output_dir`（相对项目根目录）。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
 
 ## 10. 常见问题排查
 
@@ -805,6 +838,9 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 | `No target component found` | 需要 `--script` 的 legacy target/build_target、`@target` 组件、`--target`/`--target-version` 或 `--plugin` 前缀下唯一 target 组件；声明式 Benchmark 可直接写入锁定 `target` ref |
 | 声明式 Benchmark 报 `SchemaError` | `strict_lock` 必须为 true、字段不可多余、`metrics` 必须与 evaluator metadata 完全一致；文件必须是 `.yaml`/`.yml`/`.json` 或映射 |
 | 声明式 Benchmark 报 `DigestMismatchError` | YAML/JSON 中 `ArtifactRef.digest` 与 registry/组件源码不一致；重新从 `__evalkit_ref__` 生成锁定引用 |
+| `--project` 报 `SchemaError` | 检查 `evalkit.yaml` 的 `data`/`target`/`runtime`/`scoring` 路径是否存在、各 section 是否含未知字段；重复 seed、重复 `resource_id`、非法 `runtime` 均会 fail-closed |
+| `--project` 与 `--benchmark` 同时出现 | 两者互斥；声明式 Benchmark 自带数据/目标/评分锁定，项目配置只服务组件式 `run` |
+| `evalkit init` 报 `CliError` | 目标目录已有同名文件；确认后使用 `--force` 覆盖 |
 | `latency_ms`/`token_usage` 为 `skipped` | 没有执行延迟或目标未返回保留键 `usage`；让 target/test 输出 `usage`，或检查 `EvaluationRecord` 字段 |
 | `Report` 聚合为 `error`/`skipped` | 检查 `MetricSpec.missing_policy`（`nan`/`error` 在存在缺失时产出对应状态）与自定义 aggregator 返回值是否为有限数值 |
 | `Report` 聚合为 `error` 且提示缺少 `weight` 或 `tp`/`fp`/`fn` | `weighted_mean` 需要 `details.weight`，`micro_f1` 需要 `details.tp/fp/fn`；缺失时 fail-closed 不再回退 mean |

@@ -35,7 +35,7 @@ PR-1 至 PR-5 已添加 Python 包配置、`evalkit` CLI 入口、契约/e2e 测
 | Purpose | Command |
 | --- | --- |
 | Install (editable + dev) | `python3 -m venv --system-site-packages .venv && .venv/bin/python -m pip install -e "evalkit[dev]"` |
-| CLI entry | `.venv/bin/evalkit --help`（`run` / `re-eval` / `compare` / `verify`） |
+| CLI entry | `.venv/bin/evalkit --help`（`init` / `run` / `re-eval` / `compare` / `verify` / `validate` / `lock` / `components`） |
 | Test (contract + e2e gates) | `.venv/bin/python -m pytest -q evalkit/tests/` |
 | Docs links / backticked paths / BTAE IDs | `python3 scripts/check-docs-links.py --root . --check-ids AGENTS.md SPEC.md README.md docs` |
 | CI gates (PR/push) | `.github/workflows/ci.yml`：pytest 矩阵、docs checker、`git diff --check`、secrets pattern scan、build + `twine check` |

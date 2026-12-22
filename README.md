@@ -22,7 +22,7 @@ EvalKit is a lightweight, plugin-based evaluation toolkit for teams that need tr
 | `evalkit/plugins/rag_qa/` | RAG QA modes (`retrieval_only`, `generation_only`, `e2e`), retrieval/generation/citation/latency/token metrics, injectable Judge protocol |
 | `evalkit/plugins/ie/` | NER/relation/attribute/nested-JSON schemas, canonical JSON normalization with explicit alias locks, entity/relation/field/schema metrics |
 | `evalkit/runtime_slurm/` | Optional Slurm adapter (`sbatch` / `squeue` / `scancel`, Job Array recovery, dry-run manifest parity) |
-| `evalkit/cli/` | `evalkit` CLI: `run`, `re-eval`, `compare`, `verify` |
+| `evalkit/cli/` | `evalkit` CLI: `init`, `run`, `re-eval`, `compare`, `verify`, `validate`, `lock`, `components` |
 
 ## Quick Start
 
@@ -32,6 +32,11 @@ python3 -m venv --system-site-packages .venv
 
 .venv/bin/python -m pytest -q evalkit/tests/
 .venv/bin/evalkit --help
+
+# Scaffold a decoupled project (data / target / runtime / scoring configs)
+.venv/bin/evalkit init my-eval
+cd my-eval
+../.venv/bin/evalkit run --project evalkit.yaml
 ```
 
 ## CLI at a Glance
@@ -39,6 +44,9 @@ python3 -m venv --system-site-packages .venv
 ```bash
 # Run a RAG QA or IE experiment (script provides dataset + target)
 .venv/bin/evalkit run --plugin rag_qa --script my_experiment.py --mode e2e --seeds 42 2026
+
+# Run a project whose data, target, runtime, and scoring configs are separate files
+.venv/bin/evalkit run --project evalkit.yaml
 
 # Run a locked declarative benchmark (YAML/JSON component refs, optionally with target ref);
 # component/target plugins can run without --script.
@@ -72,7 +80,7 @@ All commands write runs under `.evalkit/runs` by default (`--output-dir` to over
 
 ## Status
 
-V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3), CI/release automation (TASK-011), locked target component plugins plus CLI timeout verification (TASK-012), PyPI documentation URL metadata (TASK-013), PyPI package-description docs link (TASK-014), target helper boundary cleanup (TASK-015, `evalkit-core` 1.0.8), target config/resolution follow-up (TASK-016, `evalkit-core` 1.0.9), P0 runtime configs, locked external resources, and standard target protocol (TASK-017/018/019, `evalkit-core` 1.1.0), and P1/P2 rich aggregation, resource components, discovery API, runner retry/HTTP target, governance CLI, and artifact store (TASK-020..025, `evalkit-core` 1.2.0 staged): **122 tests passing** across PR-1 to PR-5, V1 completion, V1.1 hardening, V1.2 integrity/seed, CI governance, target plugin, release metadata, boundary, runtime-config, resource, target-protocol, aggregation, discovery, remote, and store suites. GitHub Actions CI/release workflows are configured (type/lint tooling remains unconfigured). Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
+V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3), CI/release automation (TASK-011), locked target component plugins plus CLI timeout verification (TASK-012), PyPI documentation URL metadata (TASK-013), PyPI package-description docs link (TASK-014), target helper boundary cleanup (TASK-015, `evalkit-core` 1.0.8), target config/resolution follow-up (TASK-016, `evalkit-core` 1.0.9), P0 runtime configs, locked external resources, and standard target protocol (TASK-017/018/019, `evalkit-core` 1.1.0), and P1/P2 rich aggregation, resource components, discovery API, runner retry/HTTP target, governance CLI, artifact store (TASK-020..025, `evalkit-core` 1.2.0), plus decoupled project initialization (TASK-027, `evalkit-core` 1.2.1): **137 tests passing** across PR-1 to PR-5, V1 completion, V1.1 hardening, V1.2 integrity/seed, CI governance, target plugin, release metadata, boundary, runtime-config, resource, target-protocol, aggregation, discovery, remote, store, and project-config suites. GitHub Actions CI/release workflows are configured (type/lint tooling remains unconfigured). Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
 
 ## CI & Release
 

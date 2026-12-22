@@ -49,7 +49,15 @@ from .core import (
     eval_run,
     evaluator,
     load_benchmark,
+    load_project,
     metric,
+    PROJECT_SCHEMA_VERSION,
+    DataSection,
+    ProjectConfig,
+    ProjectManifest,
+    RuntimeSection,
+    ScoringSection,
+    TargetSection,
     predict_with_target,
     re_eval,
     register_builtin_target_test,
@@ -66,7 +74,7 @@ from .core import (
 )
 from .remote import HttpTarget, RemoteTargetError
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 __all__ = [
     "ArtifactNotFoundError",
@@ -117,7 +125,15 @@ __all__ = [
     "eval_run",
     "evaluator",
     "load_benchmark",
+    "load_project",
     "metric",
+    "PROJECT_SCHEMA_VERSION",
+    "DataSection",
+    "ProjectConfig",
+    "ProjectManifest",
+    "RuntimeSection",
+    "ScoringSection",
+    "TargetSection",
     "predict_with_target",
     "re_eval",
     "register_builtin_target_test",
