@@ -186,6 +186,7 @@ seeds: [42, 2026]
 
 - `--script` 继续提供 dataset/target 或脚本内组件；`--benchmark` 指定 declarative 定义，`--seeds` 显式覆盖 YAML 中的 `seeds`，`--aggregator` 可覆盖 YAML 中的 aggregator。若 YAML 声明了锁定 `target` ref，`run_benchmark` 会在推理前以 strict lock 解析并通过 `@target` 工厂构造 target，此时 CLI 的 `--target`/`--target-version` 会被拒绝以避免绕过锁定声明。
 - 未声明 Benchmark `target` 时，CLI 按显式 `--target`（可带 `--target-version`）、非 plugin 模式下的 legacy 脚本命名空间 target、匹配 `--plugin` 前缀或脚本注册的 `@target` 组件、legacy 回退的顺序解析 target；多个候选需用 `--target` 显式选择，指定 `--target-version` 时跳过 legacy（完整优先级矩阵见 §11.2，契约测试见 `evalkit/tests/contract/test_cli_target_resolution_matrix.py`）。`--config` 作为运行时 config 传给 `@target` 工厂：仅当工厂签名包含名为 `config` 的参数（位置、仅位置或 keyword-only）或 `**kwargs` 时传入；其他名称的位置参数不会被填充，存在无法满足的必需参数时抛 `SchemaError`，无参数工厂不传。`@target(config=...)` 只参与组件 digest 锁定，不会合并进运行时 config。
+- Benchmark 还可声明 `dataset_config`/`target_config` 与 `resources`（`ResourceRef` 列表），详见 §4.4；CLI `--config` 同时作为 dataset 与 target 的运行时配置覆盖声明值，资源基准目录通过 `--resource-base-dir` 指定。
 - 省略 `metrics` 时由 evaluator metadata 推导；显式提供 `metrics` 时必须与 evaluator metadata 的 metric refs 完全一致，否则抛 `SchemaError`。`seeds` 不允许重复。
 - 显式调用方的 `judge_config`/`target_fingerprint` 参数可以覆盖 YAML/JSON 中对应字段；未传时使用声明值。执行前会以 strict lock 校验 target/aggregator/metric refs，避免推理后才失败。要让声明式 Benchmark 显式锁住缓存目标，可写入 `target` ref（推荐，同时锁定组件实现与 ref digest）以及 `target_fingerprint` 或由 CLI 传入 `--target-fingerprint`；未显式提供 `target_fingerprint` 时沿用 target 的 `__evalkit_fingerprint__`/`fingerprint` 协议，无显式协议时回退到 target ref digest，无法确定性指纹化时 fail-closed 抛 `SchemaError`。
 - 加载、digest 校验、metrics 校验或执行失败均 fail-closed：CLI 向 stderr 输出 JSON 错误并返回非零退出码。
@@ -420,6 +421,93 @@ manifest, executions, evaluations, metric_results = ledger.verify_run(
 # Explicit degraded verification when integrity.json is missing/unreadable
 .venv/bin/evalkit verify <RUN_ID> --script my_experiment.py --allow-missing-integrity --output-dir .evalkit/runs
 ```
+
+### 4.4 运行时配置、锁定外部资源与标准 Target 协议
+
+#### dataset_config / target_config
+
+`@dataset` 与 `@target` 工厂共享运行时配置协议：仅名为 `config` 的参数或 `**kwargs` 接收运行时配置，其他位置参数不填充，无法满足的必需参数抛 `SchemaError`。Benchmark 可声明：
+
+```yaml
+dataset_config:
+  samples:
+    - sample_id: s1
+      input: {question: q1}
+target_config:
+  variant: v2
+resources:
+  - resource_id: gold_manifest
+    version: "2026.1"
+    path: data/gold/MANIFEST.json
+    digest: sha256:<64 hex>
+```
+
+- `run_benchmark(..., dataset_config=..., target_config=...)` 与 `eval_run(...)` 的显式参数覆盖 YAML 声明值，`None` 回退声明值；CLI `--config` 同时作为 dataset 与 target 的运行时配置并覆盖声明值。
+- 生效配置写入 `RunManifest.dataset_config`/`target_config` 并纳入 manifest identity；旧 manifest（无这些字段）仍可加载；`re_eval` 保留这些字段。`@target(config=...)` 仍是锁定配置，不会合并进运行时配置。
+- `@dataset` 可通过 `dataset_config` 注入 samples（例如 `return (config or {}).get("samples", [])`），无需模块级 `ContextVar` 或环境变量覆盖。
+
+#### 锁定外部资源 `ResourceRef`
+
+- `ResourceRef(resource_id, version, path, digest)`：`path` 必须为相对 POSIX 路径且不含空段、`.`、`..`；`digest` 为 `sha256:<64 hex>`；同一 Benchmark/Manifest 内 `resource_id` 必须唯一。
+- 运行前 core 解析并校验资源：`resolve_resource(ref, base_dir=...)` 检查路径 containment（含 symlink 解析）、要求常规文件并校验 SHA-256；缺失抛 `ArtifactNotFoundError`，摘要不符抛 `DigestMismatchError`，路径越界或非法声明抛 `SchemaError`。重复/冲突 `resource_id` fail-closed。
+- `BenchmarkSpec.resources` 与 `RunManifest.resources` 记录锁定资源；资源路径默认相对进程 cwd，可用 `resource_base_dir` 或 CLI `--resource-base-dir` 指定。
+- strict `verify_run` 会重新校验 manifest 资源摘要；`allow_unresolved=True` / `--allow-unresolved` 仅跳过缺失文件，不豁免摘要不符。插件/脚本可通过 `from evalkit.core import resolve_resource` 读取已验证资源文件。
+
+#### 标准 Target 协议与内置通用 test
+
+```python
+from evalkit.core import SampleView, eval_run, target_predict
+
+
+class MyTarget:
+    fingerprint = "sha256:..."  # 或实现 __evalkit_fingerprint__
+
+    def predict(self, sample: SampleView):
+        return {
+            "answer": sample.input["question"],
+            "usage": {"tokens": 12.0},
+        }
+
+
+result = eval_run(
+    dataset=my_dataset,
+    test=target_predict,
+    target=MyTarget(),
+    registry=registry,
+)
+```
+
+- `Target` 协议定义 `predict(sample: SampleView) -> Mapping[str, Any]`；`SampleView` 同时支持属性与映射访问（`sample.input` 与 `sample["input"]` 等价）。可调用 target 作为回退：`predict_with_target(target, sample, *, seed=None, sample_seed=None)` 优先 `predict`，否则调用 target 本身。
+- `predict_with_target` 仅向声明 `seed`/`sample_seed` 的目标方法转发 seed；预测非映射或异步结果抛 `SchemaError`；`usage`/`trace` 保留键原样交由 runner 按既有约定消费；目标指纹仍按 `__evalkit_fingerprint__`/`fingerprint`/ref digest 解析。
+- 内置通用 test 组件 `target_predict@1.0.0`：`builtin_target_test_ref()` 返回锁定 `ArtifactRef`（可在 Benchmark YAML 中引用），`register_builtin_target_test(registry=None)` 注册到指定 registry；CLI registry 会自动注册它，因此插件/脚本无需再写通用预测 test 样板。内置 test 在 runner seed 上下文中读取 `current_seed_context()` 并转发 seed；`target_consumes_seed` 同时检查目标的 `predict` 方法。
+
+#### 富聚合器与策略（1.2.0）
+
+```python
+from evalkit.core import AggregatorRecord, aggregator
+
+
+@aggregator("group_mean", version="1.0.0")
+def group_mean(records: list[AggregatorRecord]):
+    # records 含 sample_id/status/score/details/sample_metadata/input/reference
+    dev = [item.score for item in records if item.sample_metadata.get("split") == "dev"]
+    return {"score": sum(dev) / len(dev), "details": {"n": len(dev)}}
+```
+
+- 聚合器签名首个参数名为 `records` 时接收 `AggregatorRecord` 列表；否则保持旧 `scores`（`list[float]`）接口；`MetricReport.details.aggregator_interface` 为 `records` 或 `scores`。
+- `MetricSpec`/`@metric` 支持：
+  - `weight_key="weight"`：`weighted_mean` 从每个结果的 `details[weight_key]` 读取权重；
+  - `empty_policy="skipped"`：有效分数为空时取 `skipped`（默认）/`zero`/`one`/`error`；
+  - `zero_denominator_policy="auto"`：零分母时取 `auto`（`weighted_mean` 报错、`micro_f1` 返回 `0.0`）/`error`/`zero`/`one`/`skipped`。
+- `compare` 恰好两个 run 时每指标新增 `paired`：`definition="candidate - baseline"`、`baseline_run_id`/`candidate_run_id`、匹配 `sample_ids`、`n`、`mean_diff`、`std`、`ci95_low`/`ci95_high`；单 run 或 ≥3 run 为 `null`。
+
+#### 资源组件、发现 API、重试/远程 target 与存储（1.2.0）
+
+- `@metric`/`@evaluator`/`@aggregator` 可传 `resources=[resource_ref, ...]`：资源按排序进入 `sha256_callable(..., resources=...)` 组件 digest，并在运行前合并校验写入 `RunManifest.resources`；同一 `resource_id` 冲突 fail-closed。`ResourceResolver(base_dir=...).load(ref, loader)` 按 digest 缓存结果，`closure(refs)` 返回 `{resource_id: path}`。
+- `collect_components(module_or_package)` / `register_components(registry, *sources)` 提供公共组件发现与批量注册（避免手写私有 attr 列表）。
+- `LocalRunner`/`MultiprocessingRunner` 支持 `max_retries`、`retry_backoff_s`（CLI `--max-retries`/`--retry-backoff-s`）与 `cancel()`；失败样本按指数退避重试，取消时待执行样本记 `Cancelled`，非默认重试设置进入 runtime config digest。
+- 可选 `evalkit.remote.HttpTarget(base_url, health_url=..., max_retries=..., retry_backoff_s=...)`：标准 `predict(sample, seed=..., sample_seed=...)`，请求携带确定性 `X-EvalKit-Request-Id`，`preflight()` 检查 `health_url`，429/5xx/网络错误重试并抛出带 `category` 的 `RemoteTargetError`。
+- 可选 `ContentAddressedStore(root)`：`put_bytes`/`put_file`/`verify`/`read_bytes`/`export`/`snapshot`/`pin`/`verify_pinned`，篡改或缺失 fail-closed。
 
 ## 5. RAG QA 插件详解
 
@@ -693,16 +781,19 @@ registry.discover_entry_points()
 print([(r.kind, r.ref.artifact_id) for r in registry.components()])
 ```
 
-CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在唯一匹配时直接解析 `target` 组件（无需 `--script`）；多个同类组件请使用显式 `--dataset` / `--test` / `--target` / `--evaluator` 及版本参数。`evalkit verify` 会自动加载已安装插件以重算 manifest 中 dataset/test/target/evaluator/metric 的 digest；只有某组件定义来自脚本时才需要传 `--script`。
+CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在唯一匹配时直接解析 `target` 组件（无需 `--script`）；多个同类组件请使用显式 `--dataset` / `--test` / `--target` / `--evaluator` 及版本参数。`evalkit verify` 会自动加载已安装插件以重算 manifest 中 dataset/test/target/evaluator/metric 的 digest；只有某组件定义来自脚本时才需要传 `--script`。CLI registry 同时自动注册内置 `target_predict@1.0.0` test 组件，脚本/插件只需提供 `@dataset`/`@target`/evaluator/metric 即可复用通用预测路径（见 §4.4）。
 
 ## 9. CLI 速查
 
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
-| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；target 可由插件/Benchmark ref/脚本解析；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出 |
+| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--resource-base-dir`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；target 可由插件/Benchmark ref/脚本解析；`--config` 作为 dataset/target 运行时配置覆盖 Benchmark 声明；`--resource-base-dir` 指定锁定资源基准目录；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出 |
 | `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--summary-only`, `--allow-metric-errors`, `--output-dir` | 零推理重评分并写入新 run/Report |
 | `evalkit compare` | `run_ids...`, `--strict-lock`, `--script`, `--config`, `--aggregator`/`--aggregator-version`, `--output-dir` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation` |
-| `evalkit verify` | `run_id`, `--script`, `--config`, `--strict-lock`, `--allow-unresolved`, `--allow-metric-errors`, `--allow-missing-integrity`, `--output-dir` | 始终执行严格校验（接受显式 `--strict-lock`）：Manifest/ArtifactRef/样本指纹/组件解析/文件完整性；通常需 `--script`/插件定义，离线核验用 `--allow-unresolved`；缺失/不可读 `integrity.json` 默认返回非零，显式 `--allow-missing-integrity` 降级告警并输出 `integrity_checked: false` |
+| `evalkit verify` | `run_id`, `--script`, `--config`, `--strict-lock`, `--allow-unresolved`, `--allow-metric-errors`, `--allow-missing-integrity`, `--resource-base-dir`, `--output-dir` | 始终执行严格校验（接受显式 `--strict-lock`）：Manifest/ArtifactRef/样本指纹/组件解析/文件完整性/锁定资源摘要；通常需 `--script`/插件定义，离线核验用 `--allow-unresolved`；缺失/不可读 `integrity.json` 默认返回非零，显式 `--allow-missing-integrity` 降级告警并输出 `integrity_checked: false` |
+| `evalkit lock` | `--benchmark`, `--output`, `--check`, `--write`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 从 registry 补齐缺失组件 digest、从基准目录计算缺失资源 digest，校验 BenchmarkSpec；`--check` 与现有文件不一致返回非零 `StaleBenchmarkLock`；默认仅输出预览，写文件需 `--output` 或 `--write` |
+| `evalkit validate` | `--benchmark`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 解析全部 refs/digests 与 resources，仅求值 dataset（`--config` 覆盖 runtime dataset config）报告样本数与内容摘要，不执行 target |
+| `evalkit components` | `list|describe [ID]`, `--kind`, `--version`, `--plugin`, `--script`, `--config` | 枚举/描述 registry 组件（含自动注册的内置 `target_predict`） |
 
 `--output-dir` 默认 `.evalkit/runs`。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
 
@@ -722,6 +813,17 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 | `Locked ... cannot be resolved from the registry` | `verify --strict-lock` 需要所有 manifest 引用可解析；补 `--script`/插件加载定义，或显式 `--allow-unresolved` 离线核验 |
 | `Run ... is missing integrity.json` | 账本复制/迁移丢失 `integrity.json` 或被人为删除；严格校验 fail-closed，不会静默跳过；从可信备份恢复完整性清单或重新运行生成账本，仅在明确接受降级时使用 `--allow-missing-integrity`（输出 `integrity_checked: false` + warning） |
 | `Target of type ... cannot be fingerprinted` | 为目标实现 `__evalkit_fingerprint__`/`fingerprint` 协议，或显式传入 `target_fingerprint` |
+| `Resource not found: ...` | `ResourceRef.path` 相对 cwd 或 `--resource-base-dir` 解析后文件不存在；检查路径与 `--resource-base-dir` |
+| `Resource digest mismatch ...` | 外部资源内容与 `ResourceRef.digest` 不符；恢复资源文件，或更新 ref digest 并重新锁定 Benchmark/重跑 |
+| `Resource ... path escapes the base directory` | 资源路径或 symlink 越出基准目录；改为基准目录内的相对路径 |
+| `Target must expose predict(sample) or be callable` | 目标未实现标准 `Target.predict(sample)` 且不可调用；按 §4.4 实现协议或改用 `predict_with_target` |
+| `Target prediction must be a mapping` | `predict` 返回非字典/映射；返回 prediction dict（可含 `usage`/`trace` 保留键） |
+| `Async targets are not supported` | 内置 `target_predict` 仅支持同步 predict；改用同步目标或自定义 test |
+| `Dataset factory must accept runtime config ...` | `@dataset` 工厂声明了非 `config` 的必需参数；改名为 `config` 或接受 `**kwargs` |
+| `StaleBenchmarkLock` | `evalkit lock --check` 发现 YAML 与当前生成结果不一致；重新运行 `evalkit lock --output ...` 或更新后提交 |
+| `Remote target returned HTTP ...` | `HttpTarget` 请求失败；按 `RemoteTargetError.category`（`client`/`server`/`network`/`timeout`/`protocol`/`preflight`）定位 |
+| `collect_components expects ...` | 传入的发现源不是 module/package/import 路径/可调用对象/可迭代组件集合 |
+| `Stored object not found` / `Stored object digest mismatch` | 内容寻址存储对象缺失或被篡改；从可信来源重新 `put_file`/`put_bytes` |
 | `Ambiguous evaluator/test component` | 同一 registry 中有多个同类组件；使用 `--evaluator` / `--evaluator-version` 或 `--test` 显式选择 |
 | `Cannot hash callable source` | `@dataset` / `@test` 等组件必须定义在真实 `.py` 文件中（`inspect.getsource` 无法从 REPL 或交互式 lambda 提取源码） |
 | `VersionLockError` | `strict_lock=True` 禁止隐式 `latest`；提供精确 SemVer 或使用带精确 `__evalkit_ref__` 的组件 |
@@ -748,7 +850,7 @@ python3 scripts/secrets-scan.py --range origin/master..HEAD
 - 本地复现 CI 的关键命令：`.venv/bin/python -m pytest -q evalkit/tests/`、`python3 scripts/check-docs-links.py --root . --check-ids AGENTS.md SPEC.md README.md docs`、`git diff --check`、`python3 scripts/secrets-scan.py --range origin/master..HEAD`、`python -m build --outdir evalkit/dist evalkit`。
 
 - 任务记录在 [docs/tasks/](tasks/)，验证证据在 [docs/evidence/](evidence/)。
-- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md)、[ADR-003](adr/ADR-003-fail-closed-hardening.md) 与 [ADR-006](adr/ADR-006-target-config-and-component-boundary.md)。
+- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md)、[ADR-003](adr/ADR-003-fail-closed-hardening.md)、[ADR-006](adr/ADR-006-target-config-and-component-boundary.md)、[ADR-007](adr/ADR-007-runtime-config-resources-target-protocol.md) 与 [ADR-008](adr/ADR-008-rich-aggregation-resources-governance.md)。
 - `evalkit/core/` 的纯净边界由 AST 契约门禁持续检查（禁止领域插件、Slurm 命令等业务依赖）。
 - 修改 core 契约、Manifest/Output schema 或插件输出契约前，请先阅读 [AGENTS.md](../AGENTS.md) 的锁定规则与 [SPEC.md](../SPEC.md)。
 
@@ -784,3 +886,18 @@ python3 scripts/secrets-scan.py --range origin/master..HEAD
 | 无任何 target 来源 | 返回 `None`（由使用 target 的 test 决定后续行为） |
 
 对应契约测试：`evalkit/tests/contract/test_cli_target_resolution_matrix.py` 与 `evalkit/tests/e2e/test_target_plugin_cli_e2e.py`。
+
+#### 1.0.9 → 1.1.0 新特性与兼容说明
+
+- 新增可选 `BenchmarkSpec`/`RunManifest` 字段：`dataset_config`、`target_config`、`resources`（默认 `null`/`[]`）；`schema_version` 保持 `1.0.0`，旧 manifest 无需迁移即可加载与校验。
+- `@dataset` 工厂此前始终零参调用；现在若签名含名为 `config` 的参数或 `**kwargs` 会收到运行时配置（未传时为 `None`），零参或仅含可选非 `config` 参数的数据集行为不变。
+- 新增标准 `Target` 协议与内置 `target_predict` test 组件；`SampleView`、`ResourceRef`、`resolve_resource`、`predict_with_target`、`target_predict`、`builtin_target_test_ref`、`register_builtin_target_test` 从 `evalkit` 与 `evalkit.core` 导出；`evalkit.core.runner` 继续 re-export seed 辅助。
+- 设计记录见 [ADR-007](adr/ADR-007-runtime-config-resources-target-protocol.md)。
+
+#### 1.1.0 → 1.2.0 新特性与兼容说明
+
+- `MetricSpec` 新增可选字段 `weight_key`/`empty_policy`/`zero_denominator_policy`；默认值保持既有行为，旧指标 metadata 可加载。`@aggregator` 仅在首个参数名为 `records` 时接收 `AggregatorRecord`，否则保持 `list[float]`。
+- `compare` 两 run 结果新增 `paired` 字段；单 run/多 run 为 `null`，既有 `mean`/`std`/`ci95_*` 字段不变。
+- `@metric`/`@evaluator`/`@aggregator` 声明 `resources=` 时组件 digest 改变（资源 ref 排序后并入 digest），新运行会把资源写入 `RunManifest.resources`；未声明资源的组件 digest 不变。
+- 新增公开 API：`AggregatorRecord`、`EmptyPolicy`、`ZeroDenominatorPolicy`、`ResourceResolver`、`collect_components`、`register_components`、`ContentAddressedStore`、`HttpTarget`、`RemoteTargetError`；CLI 新增 `lock`/`validate`/`components` 与 `--max-retries`/`--retry-backoff-s`。
+- 设计记录见 [ADR-008](adr/ADR-008-rich-aggregation-resources-governance.md)。

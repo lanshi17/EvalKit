@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hmac
+import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from .contracts import (
     ArtifactRef,
+    EvaluationRecord,
     MetricReport,
     MetricResult,
     MetricSpec,
@@ -24,6 +27,72 @@ from .hashing import sha256_callable
 from .registry import ComponentRecord, ComponentRegistry, default_registry
 
 _RefKey = tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class AggregatorRecord:
+    """Rich per-sample input passed to custom aggregators declaring ``records``."""
+
+    sample_id: str
+    metric_id: str
+    metric_version: str
+    status: str
+    score: float | None
+    details: Mapping[str, Any] = field(default_factory=dict)
+    sample_metadata: Mapping[str, Any] = field(default_factory=dict)
+    input: Mapping[str, Any] = field(default_factory=dict)
+    reference: Mapping[str, Any] | None = None
+
+
+def _rich_aggregator_parameter(
+    aggregator: Callable[..., Any],
+) -> inspect.Parameter | None:
+    try:
+        parameters = list(inspect.signature(aggregator).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    for parameter in parameters:
+        if parameter.name == "records" and parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return parameter
+    return None
+
+
+def _build_aggregator_records(
+    ref: ArtifactRef,
+    results: Sequence[MetricResult],
+    evaluations_by_sample: Mapping[str, EvaluationRecord] | None,
+) -> list[AggregatorRecord]:
+    records: list[AggregatorRecord] = []
+    for result in results:
+        evaluation = (
+            evaluations_by_sample.get(result.sample_id)
+            if evaluations_by_sample is not None
+            else None
+        )
+        records.append(
+            AggregatorRecord(
+                sample_id=result.sample_id,
+                metric_id=ref.artifact_id,
+                metric_version=ref.version,
+                status=result.status,
+                score=result.score,
+                details=dict(result.details),
+                sample_metadata=(
+                    dict(evaluation.metadata) if evaluation is not None else {}
+                ),
+                input=dict(evaluation.input) if evaluation is not None else {},
+                reference=(
+                    dict(evaluation.reference)
+                    if evaluation is not None and evaluation.reference is not None
+                    else None
+                ),
+            )
+        )
+    return records
 
 
 def _ref_key(ref: ArtifactRef) -> _RefKey:
@@ -75,7 +144,16 @@ def _normalize_aggregator(
         if component.kind != "aggregator":
             raise SchemaError(f"Expected an aggregator component, got {component.kind}")
         config = component.metadata.get("config") if isinstance(component.metadata, Mapping) else None
-        actual = sha256_callable(component.target, config=config)
+        resources = (
+            component.metadata.get("resources")
+            if isinstance(component.metadata, Mapping)
+            else None
+        )
+        actual = sha256_callable(
+            component.target,
+            config=config,
+            resources=resources,
+        )
         if not hmac.compare_digest(actual, component.ref.digest):
             raise DigestMismatchError(
                 f"Stored digest for {component.ref.artifact_id}@{component.ref.version} "
@@ -97,7 +175,10 @@ def _normalize_aggregator(
             )
         metadata = getattr(component, "__evalkit_metadata__", None) or {}
         config = metadata.get("config") if isinstance(metadata, Mapping) else None
-        actual = sha256_callable(component, config=config)
+        resources = (
+            metadata.get("resources") if isinstance(metadata, Mapping) else None
+        )
+        actual = sha256_callable(component, config=config, resources=resources)
         if not hmac.compare_digest(actual, ref.digest):
             raise DigestMismatchError(
                 f"Component digest for {ref.artifact_id}@{ref.version} does not match "
@@ -199,18 +280,42 @@ def _builtin_aggregate(
     spec: MetricSpec,
     entries: Sequence[tuple[float, MetricResult | None]],
     scores: Sequence[float],
-) -> tuple[float, dict[str, Any]]:
+) -> tuple[float | None, dict[str, Any]]:
+    def zero_denominator(
+        *,
+        default_action: str,
+        method_details: dict[str, Any],
+    ) -> tuple[float | None, dict[str, Any]]:
+        action = (
+            default_action
+            if spec.zero_denominator_policy == "auto"
+            else spec.zero_denominator_policy
+        )
+        details = {**method_details, "zero_denominator_policy": action}
+        if action == "error":
+            raise SchemaError(
+                f"{spec.aggregation} aggregation for {spec.metric_id}@{spec.version} "
+                "has a zero denominator under zero_denominator_policy='error'"
+            )
+        if action == "zero":
+            return 0.0, details
+        if action == "one":
+            return 1.0, details
+        details["reason"] = "zero_denominator_skipped"
+        return None, details
+
     if spec.aggregation == "weighted_mean":
         weights: list[float] = []
+        weight_key = spec.weight_key
         for _, result in entries:
             if result is None:
                 weights = []
                 break
-            raw_weight = result.details.get("weight") if result.details else None
+            raw_weight = result.details.get(weight_key) if result.details else None
             if raw_weight is None:
                 raise SchemaError(
                     f"weighted_mean aggregation for {spec.metric_id}@{spec.version} "
-                    "requires details.weight on every included sample"
+                    f"requires details.{weight_key} on every included sample"
                 )
             try:
                 weight = _finite_number(raw_weight, label="weight")
@@ -219,16 +324,24 @@ def _builtin_aggregate(
             if weight < 0:
                 raise SchemaError(
                     f"weighted_mean aggregation for {spec.metric_id}@{spec.version} "
-                    "requires non-negative details.weight values"
+                    f"requires non-negative details.{weight_key} values"
                 )
             weights.append(weight)
         total_weight = math.fsum(weights) if weights else 0.0
         if weights and len(weights) == len(scores) and total_weight > 0:
             value = math.fsum(score * weight for score, weight in zip(scores, weights)) / total_weight
             return value, {"method": "weighted_mean", "weight_total": total_weight}
+        if len(weights) == len(scores):
+            return zero_denominator(
+                default_action="error",
+                method_details={
+                    "method": "weighted_mean",
+                    "weight_total": total_weight,
+                },
+            )
         raise SchemaError(
             f"weighted_mean aggregation for {spec.metric_id}@{spec.version} "
-            "requires a positive total weight"
+            "requires a weight for every included sample"
         )
     if spec.aggregation == "micro_f1":
         totals = {"tp": 0.0, "fp": 0.0, "fn": 0.0}
@@ -259,8 +372,12 @@ def _builtin_aggregate(
                 totals[key] += amount
         if usable:
             denominator = 2.0 * totals["tp"] + totals["fp"] + totals["fn"]
-            value = (2.0 * totals["tp"] / denominator) if denominator > 0 else 0.0
-            return value, {"method": "micro_f1", **totals}
+            if denominator > 0:
+                return 2.0 * totals["tp"] / denominator, {"method": "micro_f1", **totals}
+            return zero_denominator(
+                default_action="zero",
+                method_details={"method": "micro_f1", **totals},
+            )
         raise SchemaError(
             f"micro_f1 aggregation for {spec.metric_id}@{spec.version} "
             "requires at least one included sample"
@@ -307,6 +424,7 @@ def _aggregate_metric(
     spec: MetricSpec,
     results: Sequence[MetricResult],
     custom: tuple[Callable[..., Any], ArtifactRef] | None,
+    evaluations_by_sample: Mapping[str, EvaluationRecord] | None = None,
 ) -> MetricReport:
     entries, missing, policy_reason = _entries_for_policy(results, spec)
     ok_count = sum(1 for item in results if item.status == "ok")
@@ -335,6 +453,38 @@ def _aggregate_metric(
         )
     scores = [score for score, _ in entries]
     if not scores:
+        details["empty_policy"] = spec.empty_policy
+        if spec.empty_policy == "error":
+            details["reason"] = "empty_scores_under_error_policy"
+            return MetricReport(
+                metric_ref=ref,
+                aggregation=spec.aggregation,
+                direction=spec.direction,
+                value=None,
+                status="error",
+                sample_count=len(results),
+                ok_count=ok_count,
+                skipped_count=skipped_count,
+                error_count=error_count,
+                aggregator_ref=custom[1] if custom is not None else None,
+                details=details,
+            )
+        if spec.empty_policy in ("zero", "one"):
+            details["reason"] = f"empty_scores_under_{spec.empty_policy}_policy"
+            details["method"] = "empty_policy"
+            return MetricReport(
+                metric_ref=ref,
+                aggregation=spec.aggregation,
+                direction=spec.direction,
+                value=0.0 if spec.empty_policy == "zero" else 1.0,
+                status="ok",
+                sample_count=len(results),
+                ok_count=ok_count,
+                skipped_count=skipped_count,
+                error_count=error_count,
+                aggregator_ref=custom[1] if custom is not None else None,
+                details=details,
+            )
         details["reason"] = "no_valid_scores"
         return MetricReport(
             metric_ref=ref,
@@ -352,7 +502,21 @@ def _aggregate_metric(
     if custom is not None:
         callable_aggregator, aggregator_ref = custom
         try:
-            raw = callable_aggregator(list(scores))
+            rich_param = _rich_aggregator_parameter(callable_aggregator)
+            if rich_param is not None:
+                records = _build_aggregator_records(
+                    ref,
+                    results,
+                    evaluations_by_sample,
+                )
+                if rich_param.kind is inspect.Parameter.POSITIONAL_ONLY:
+                    raw = callable_aggregator(records)
+                else:
+                    raw = callable_aggregator(records=records)
+                interface = "records"
+            else:
+                raw = callable_aggregator(list(scores))
+                interface = "scores"
             extra_details: dict[str, Any] = {}
             if isinstance(raw, Mapping):
                 if "score" in raw:
@@ -374,6 +538,7 @@ def _aggregate_metric(
             value = _finite_number(raw_score, label="aggregator score")
             details.update(extra_details)
             details["aggregator"] = f"{aggregator_ref.artifact_id}@{aggregator_ref.version}"
+            details["aggregator_interface"] = interface
             return MetricReport(
                 metric_ref=ref,
                 aggregation=spec.aggregation,
@@ -420,12 +585,15 @@ def _aggregate_metric(
             details=details,
         )
     details.update(method_details)
+    status = "ok" if value is not None else "skipped"
+    if value is None:
+        details.setdefault("reason", "zero_denominator_skipped")
     return MetricReport(
         metric_ref=ref,
         aggregation=spec.aggregation,
         direction=spec.direction,
         value=value,
-        status="ok",
+        status=status,
         sample_count=len(results),
         ok_count=ok_count,
         skipped_count=skipped_count,
@@ -439,6 +607,7 @@ def build_report(
     manifest: RunManifest,
     metric_results: Sequence[MetricResult],
     *,
+    evaluations: Sequence[EvaluationRecord] | None = None,
     registry: ComponentRegistry | None = None,
     aggregator: Any = None,
     aggregators: Any = None,
@@ -448,6 +617,13 @@ def build_report(
         raise SchemaError("build_report expects a RunManifest")
     if any(not isinstance(item, MetricResult) for item in metric_results):
         raise SchemaError("build_report expects MetricResult items")
+    evaluations_by_sample: dict[str, EvaluationRecord] | None = None
+    if evaluations is not None:
+        if any(not isinstance(item, EvaluationRecord) for item in evaluations):
+            raise SchemaError("build_report expects EvaluationRecord items")
+        evaluations_by_sample = {
+            record.sample_id: record for record in evaluations
+        }
     default_agg, overrides = _normalize_aggregator_config(
         aggregator,
         aggregators,
@@ -487,6 +663,7 @@ def build_report(
                 spec=spec,
                 results=results,
                 custom=custom,
+                evaluations_by_sample=evaluations_by_sample,
             )
         )
     return Report(
@@ -496,4 +673,4 @@ def build_report(
     )
 
 
-__all__ = ["build_report"]
+__all__ = ["AggregatorRecord", "build_report"]

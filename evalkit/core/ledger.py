@@ -26,6 +26,7 @@ from .contracts import (
     MetricSpec,
     MetricResult,
     Report,
+    ResourceRef,
     RunManifest,
     Sample,
     dataset_content_digest,
@@ -39,6 +40,8 @@ from .errors import (
     SchemaError,
 )
 from .hashing import canonical_json, sha256_bytes, sha256_callable, sha256_file, sha256_obj
+from .factories import call_factory, normalize_runtime_config
+from .resources import resolve_resource, validate_resources
 from .registry import (
     ComponentRecord,
     ComponentRegistry,
@@ -59,9 +62,8 @@ from .runner import (
     _safe_name,
     _write_trace_jsonl,
     normalize_samples,
-    test_consumes_seed,
-    target_consumes_seed,
 )
+from .seeds import target_consumes_seed, test_consumes_seed
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _RUN_FILES = (
@@ -242,13 +244,18 @@ def _runtime_config_digest(
     timeout_s: float | None,
 ) -> str:
     effective_timeout = runner.timeout_s if timeout_s is None else timeout_s
-    return sha256_obj(
-        {
-            "runtime_name": runner.runtime_name,
-            "concurrency": runner.concurrency,
-            "timeout_s": effective_timeout,
-        }
-    )
+    payload: dict[str, Any] = {
+        "runtime_name": runner.runtime_name,
+        "concurrency": runner.concurrency,
+        "timeout_s": effective_timeout,
+    }
+    max_retries = getattr(runner, "max_retries", 0)
+    retry_backoff_s = getattr(runner, "retry_backoff_s", 0.0)
+    if max_retries:
+        payload["max_retries"] = max_retries
+    if retry_backoff_s:
+        payload["retry_backoff_s"] = retry_backoff_s
+    return sha256_obj(payload)
 
 
 class MetricComparison(Mapping[str, Any]):
@@ -268,6 +275,7 @@ class MetricComparison(Mapping[str, Any]):
         ci95_high: float | None = None,
         aggregation: str = "mean",
         direction: str = "maximize",
+        paired: dict[str, Any] | None = None,
     ) -> None:
         self.metric_id = metric_id
         self.version = version
@@ -282,6 +290,7 @@ class MetricComparison(Mapping[str, Any]):
         self.ci95_high = ci95_high
         self.aggregation = aggregation
         self.direction = direction
+        self.paired = paired
         self._fields = (
             "metric_id",
             "version",
@@ -296,6 +305,7 @@ class MetricComparison(Mapping[str, Any]):
             "ci95_high",
             "aggregation",
             "direction",
+            "paired",
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -313,6 +323,7 @@ class MetricComparison(Mapping[str, Any]):
             "ci95_high": self.ci95_high,
             "aggregation": self.aggregation,
             "direction": self.direction,
+            "paired": self.paired,
         }
 
     def __getitem__(self, key: str) -> Any:
@@ -499,6 +510,7 @@ def _build_comparison(
     run_ids: Sequence[str],
     results_by_run: Mapping[str, Sequence[MetricResult]],
     *,
+    evaluations_by_run: Mapping[str, Sequence[EvaluationRecord]] | None = None,
     registry: ComponentRegistry | None = None,
     strict_lock: bool = False,
     aggregator: Any = None,
@@ -562,6 +574,14 @@ def _build_comparison(
                 for entry_run_id, result in entries
                 if entry_run_id == run_id
             ]
+            evaluations_by_sample = (
+                {
+                    record.sample_id: record
+                    for record in evaluations_by_run.get(run_id, ())
+                }
+                if evaluations_by_run is not None
+                else None
+            )
             scores = [
                 float(result.score)  # type: ignore[arg-type]
                 for result in run_results
@@ -574,6 +594,7 @@ def _build_comparison(
                 spec=spec,
                 results=run_results,
                 custom=custom,
+                evaluations_by_sample=evaluations_by_sample,
             )
             run_value = run_report.value if run_report.status == "ok" else None
             per_run[run_id] = {
@@ -612,6 +633,52 @@ def _build_comparison(
             std = 0.0
             interval_values = []
         ci95_low, ci95_high = _ci95(interval_values, mean)
+        paired: dict[str, Any] | None = None
+        if len(run_ids) == 2:
+            baseline_run, candidate_run = run_ids
+            baseline_results = {
+                result.sample_id: result
+                for entry_run_id, result in entries
+                if entry_run_id == baseline_run
+            }
+            candidate_results = {
+                result.sample_id: result
+                for entry_run_id, result in entries
+                if entry_run_id == candidate_run
+            }
+            diffs: list[float] = []
+            paired_samples: list[str] = []
+            for sample_id in sorted(set(baseline_results) & set(candidate_results)):
+                base = baseline_results[sample_id]
+                cand = candidate_results[sample_id]
+                if (
+                    base.status != "ok"
+                    or cand.status != "ok"
+                    or base.score is None
+                    or cand.score is None
+                ):
+                    continue
+                base_score = float(base.score)
+                cand_score = float(cand.score)
+                if not (
+                    math.isfinite(base_score) and math.isfinite(cand_score)
+                ):
+                    continue
+                diffs.append(cand_score - base_score)
+                paired_samples.append(sample_id)
+            mean_diff = _mean(diffs) if diffs else None
+            paired_ci_low, paired_ci_high = _ci95(diffs, mean_diff)
+            paired = {
+                "baseline_run_id": baseline_run,
+                "candidate_run_id": candidate_run,
+                "definition": "candidate - baseline",
+                "n": len(diffs),
+                "sample_ids": paired_samples,
+                "mean_diff": mean_diff,
+                "std": _population_std(diffs) if diffs else 0.0,
+                "ci95_low": paired_ci_low,
+                "ci95_high": paired_ci_high,
+            }
         key = (
             metric_id
             if len(versions_by_id.get(metric_id, ())) == 1
@@ -631,6 +698,7 @@ def _build_comparison(
             ci95_high=ci95_high,
             aggregation=spec.aggregation,
             direction=spec.direction,
+            paired=paired,
         )
     return ComparisonResult(run_ids, metric_comparisons)
 
@@ -1024,6 +1092,7 @@ class ExperimentLedger:
         allow_unresolved: bool = False,
         allow_metric_errors: bool = False,
         allow_missing_integrity: bool = False,
+        resource_base_dir: str | Path | None = None,
     ) -> tuple[
         RunManifest,
         list[ExecutionRecord],
@@ -1165,6 +1234,12 @@ class ExperimentLedger:
                 report=report,
                 allow_unresolved=allow_unresolved,
             )
+            for resource in manifest.resources:
+                try:
+                    resolve_resource(resource, base_dir=resource_base_dir)
+                except ArtifactNotFoundError:
+                    if not allow_unresolved:
+                        raise
         if not allow_metric_errors:
             error_results = [
                 result for result in metric_results if result.status == "error"
@@ -1245,15 +1320,21 @@ class ExperimentLedger:
         if not ids:
             raise SchemaError("compare requires at least one run_id")
         results_by_run: dict[str, list[MetricResult]] = {}
+        evaluations_by_run: dict[str, list[EvaluationRecord]] = {}
         for run_id in ids:
             self.load_manifest(run_id, strict_lock=strict_lock)
             results_by_run[run_id] = self.load_metric_results(
                 run_id,
                 strict_lock=strict_lock,
             )
+            evaluations_by_run[run_id] = self.load_evaluations(
+                run_id,
+                strict_lock=strict_lock,
+            )
         return _build_comparison(
             ids,
             results_by_run,
+            evaluations_by_run=evaluations_by_run,
             registry=registry,
             strict_lock=strict_lock,
             aggregator=aggregator,
@@ -1328,6 +1409,17 @@ def _evaluator_metric_refs(record: ComponentRecord) -> tuple[ArtifactRef, ...]:
             )
         refs.append(item)
     return tuple(refs)
+
+
+def _record_declared_resources(record: ComponentRecord) -> list[Any]:
+    metadata = record.metadata if isinstance(record.metadata, Mapping) else {}
+    declared = metadata.get("resources") or ()
+    if not isinstance(declared, (list, tuple, set, frozenset)):
+        raise SchemaError(
+            f"Component {record.ref.artifact_id}@{record.ref.version} has invalid "
+            "resource metadata"
+        )
+    return list(declared)
 
 
 def _metric_ref_for_item(
@@ -1690,6 +1782,9 @@ def _run_one_seed(
     registry: ComponentRegistry | None,
     aggregator: Any,
     aggregators: Any,
+    dataset_config: dict[str, Any] | None,
+    target_config: dict[str, Any] | None,
+    resources: Sequence[ResourceRef],
 ) -> EvalRunResult:
     manifest = RunManifest(
         run_id=run_id,
@@ -1711,6 +1806,9 @@ def _run_one_seed(
         runtime_config_digest=_runtime_config_digest(runner, timeout_s),
         env_digest=_environment_digest(),
         judge_config=judge_config,
+        dataset_config=dataset_config,
+        target_config=target_config,
+        resources=list(resources),
     )
     manifest = ledger.save_manifest(manifest)
     run_kwargs: dict[str, Any] = {}
@@ -1744,6 +1842,7 @@ def _run_one_seed(
     report = build_report(
         manifest,
         metric_results,
+        evaluations=evaluations,
         registry=registry,
         aggregator=aggregator,
         aggregators=aggregators,
@@ -1801,9 +1900,15 @@ def eval_run(
     strict_lock: bool = False,
     run_id: str | None = None,
     timeout_s: float | None = None,
+    max_retries: int | None = None,
+    retry_backoff_s: float | None = None,
     concurrency: int | None = None,
     trace_dir: str | Path | None = None,
     judge_config: dict[str, Any] | None = None,
+    dataset_config: Mapping[str, Any] | None = None,
+    target_config: Mapping[str, Any] | None = None,
+    resources: Sequence[ResourceRef | Mapping[str, Any]] | None = None,
+    resource_base_dir: str | Path | None = None,
     target_fingerprint: str | None = None,
     target_ref: ArtifactRef | None = None,
     aggregator: Any = None,
@@ -1826,6 +1931,18 @@ def eval_run(
     active_ledger = ledger if ledger is not None else ExperimentLedger()
     if run_id is not None:
         active_ledger._validate_run_id(run_id)
+    normalized_dataset_config = normalize_runtime_config(
+        dataset_config,
+        label="dataset_config",
+    )
+    normalized_target_config = normalize_runtime_config(
+        target_config,
+        label="target_config",
+    )
+    explicit_resources = validate_resources(
+        resources,
+        base_dir=resource_base_dir,
+    )
 
     dataset_record = resolve_component(
         dataset,
@@ -1833,7 +1950,11 @@ def eval_run(
         registry=registry,
         strict_lock=strict_lock,
     )
-    raw_samples = dataset_record.target()
+    raw_samples = call_factory(
+        dataset_record.target,
+        normalized_dataset_config,
+        label="Dataset",
+    )
     samples = normalize_samples(raw_samples)
     content_digest = dataset_content_digest(samples)
     test_record = resolve_component(
@@ -1854,6 +1975,33 @@ def eval_run(
         for record in evaluator_records
         for ref in _evaluator_metric_refs(record)
     )
+    declared_resources: list[Any] = list(resources or ())
+    for record in evaluator_records:
+        declared_resources.extend(_record_declared_resources(record))
+    for metric_ref in metric_refs:
+        try:
+            metric_record = (
+                registry.resolve_ref(
+                    metric_ref,
+                    kind="metric",
+                    strict_lock=strict_lock,
+                )
+                if registry is not None
+                else default_registry.resolve_ref(
+                    metric_ref,
+                    kind="metric",
+                    strict_lock=strict_lock,
+                )
+            )
+        except ArtifactNotFoundError:
+            continue
+        declared_resources.extend(_record_declared_resources(metric_record))
+    resolved_resources = validate_resources(
+        declared_resources,
+        base_dir=resource_base_dir,
+    )
+    if explicit_resources and not resolved_resources:
+        resolved_resources = explicit_resources
 
     if runner is not None and runtime is not None:
         raise SchemaError("Provide either runner or runtime, not both")
@@ -1868,15 +2016,21 @@ def eval_run(
                 concurrency if concurrency is not None else 1,
                 timeout_s=timeout_s,
                 trace_dir=trace_dir,
+                max_retries=0 if max_retries is None else max_retries,
+                retry_backoff_s=0.0 if retry_backoff_s is None else retry_backoff_s,
             )
         else:
             runner = LocalRunner(
                 concurrency if concurrency is not None else 1,
                 timeout_s=timeout_s,
                 trace_dir=trace_dir,
+                max_retries=0 if max_retries is None else max_retries,
+                retry_backoff_s=0.0 if retry_backoff_s is None else retry_backoff_s,
             )
-    elif concurrency is not None:
-        raise SchemaError("concurrency cannot be combined with an explicit runner")
+    elif concurrency is not None or max_retries is not None or retry_backoff_s is not None:
+        raise SchemaError(
+            "concurrency/max_retries/retry_backoff_s cannot be combined with an explicit runner"
+        )
 
     base_run_id = run_id if run_id is not None else f"run-{uuid.uuid4().hex[:12]}"
     single_seed = len(seed_values) == 1
@@ -1908,6 +2062,9 @@ def eval_run(
             registry=registry,
             aggregator=aggregator,
             aggregators=aggregators,
+            dataset_config=normalized_dataset_config,
+            target_config=normalized_target_config,
+            resources=resolved_resources,
         )
         results.append(result)
     if len(results) == 1:
@@ -2023,6 +2180,7 @@ def re_eval(
     report = build_report(
         new_manifest,
         metric_results,
+        evaluations=evaluations,
         registry=registry,
         aggregator=aggregator,
         aggregators=aggregators,

@@ -5,7 +5,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Callable, TypeVar
 
-from .contracts import Aggregation, ArtifactRef, Direction, MetricSpec, MissingPolicy
+from .contracts import (
+    Aggregation,
+    ArtifactRef,
+    Direction,
+    EmptyPolicy,
+    MetricSpec,
+    MissingPolicy,
+    ZeroDenominatorPolicy,
+)
 from .errors import SchemaError
 from .hashing import sha256_callable
 from .registry import ComponentKind, ComponentRegistry, default_registry
@@ -33,15 +41,23 @@ def _apply(
     registry: ComponentRegistry | None,
     metadata: dict[str, Any],
     config: Any = None,
+    resources: Sequence[Any] = (),
 ) -> F:
     if not callable(func):
         raise SchemaError(f"@{kind} can only decorate callables")
+    normalized_resources: tuple[Any, ...] = tuple(resources or ())
+    if normalized_resources:
+        metadata = {**metadata, "resources": normalized_resources}
     if config is not None:
         metadata = {**metadata, "config": config}
     ref = ArtifactRef(
         artifact_id=artifact_id,
         version=version,
-        digest=sha256_callable(func, config=config),
+        digest=sha256_callable(
+            func,
+            config=config,
+            resources=normalized_resources or None,
+        ),
     )
     active_registry = registry if registry is not None else default_registry
     record = active_registry.register(kind, ref, func, metadata=metadata)
@@ -85,6 +101,10 @@ def metric(
     value_range: tuple[float, float] = (0.0, 1.0),
     missing_policy: MissingPolicy = "skip",
     aggregation: Aggregation = "mean",
+    weight_key: str = "weight",
+    empty_policy: EmptyPolicy = "skipped",
+    zero_denominator_policy: ZeroDenominatorPolicy = "auto",
+    resources: Sequence[Any] = (),
     config: Any = None,
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
@@ -95,6 +115,9 @@ def metric(
         value_range=value_range,
         missing_policy=missing_policy,
         aggregation=aggregation,
+        weight_key=weight_key,
+        empty_policy=empty_policy,
+        zero_denominator_policy=zero_denominator_policy,
     )
 
     def decorator(func: F) -> F:
@@ -106,6 +129,7 @@ def metric(
             registry,
             {"spec": spec},
             config=config,
+            resources=resources,
         )
 
     return decorator
@@ -116,6 +140,7 @@ def evaluator(
     version: str = "1.0.0",
     *,
     metrics: Sequence[Callable[..., Any] | ArtifactRef] = (),
+    resources: Sequence[Any] = (),
     config: Any = None,
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
@@ -130,6 +155,7 @@ def evaluator(
             registry,
             {"metrics": metric_refs},
             config=config,
+            resources=resources,
         )
 
     return decorator
@@ -140,6 +166,7 @@ def aggregator(
     version: str = "1.0.0",
     *,
     config: Any = None,
+    resources: Sequence[Any] = (),
     registry: ComponentRegistry | None = None,
     **options: Any,
 ) -> Callable[[F], F]:
@@ -154,6 +181,7 @@ def aggregator(
             registry,
             {"options": dict(options)},
             config=effective_config,
+            resources=resources,
         )
 
     return decorator

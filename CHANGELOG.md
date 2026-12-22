@@ -4,6 +4,85 @@ All notable changes to `evalkit-core` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-22
+
+Staged by TASK-020..025; publish by tagging `v1.2.0` through the release
+workflow.
+
+### Added
+
+- Rich custom aggregators: callbacks declaring a `records` parameter receive
+  `AggregatorRecord` items (score, status, details, sample metadata/input/
+  reference); `scores`-signature aggregators keep the legacy `list[float]`
+  interface, and report details record `aggregator_interface`.
+- `MetricSpec`/`@metric` optional `weight_key`, `empty_policy`
+  (`skipped|zero|one|error`), and `zero_denominator_policy`
+  (`auto|error|zero|one|skipped`); defaults preserve prior behavior.
+- Paired comparison for exactly two runs in `compare`: `paired` reports
+  `definition="candidate - baseline"`, matched `sample_ids`, `n`, `mean_diff`,
+  `std`, and t-based 95% CI.
+- Component resource metadata: `@metric`/`@evaluator`/`@aggregator` accept
+  `resources=`; resource refs join component digests and `RunManifest.resources`;
+  `ResourceResolver` provides digest-keyed caching and closure resolution.
+- Public component discovery: `collect_components` and `register_components`.
+- Runner retry/cancel hooks (`max_retries`, `retry_backoff_s`, `cancel()`) and
+  CLI `--max-retries`/`--retry-backoff-s`; optional `evalkit.remote.HttpTarget`
+  (preflight, idempotent request IDs, retries, failure classification) with
+  `RemoteTargetError`.
+- Governance CLI: `evalkit lock`, `evalkit validate`, and
+  `evalkit components list|describe`.
+- Optional content-addressed artifact store:
+  `evalkit.core.store.ContentAddressedStore` with `export`, `snapshot`, `pin`,
+  and `verify_pinned`.
+
+### Changed
+
+- `evalkit` and `evalkit.core` export `AggregatorRecord`, `EmptyPolicy`,
+  `ZeroDenominatorPolicy`, `ResourceResolver`, `collect_components`,
+  `register_components`, and `ContentAddressedStore`; `evalkit` additionally
+  exports `HttpTarget` and `RemoteTargetError`.
+- `MetricComparison`/`ComparisonResult` serialize an extra `paired` field
+  (`null` except for two-run comparisons).
+- Package version staged at `1.2.0` (PyPI publication not performed in
+  TASK-020..025).
+
+## [1.1.0] - 2026-12-22
+
+Staged by TASK-017/018/019; publish by tagging `v1.1.0` through the release
+workflow.
+
+### Added
+
+- Declarative runtime configs: `BenchmarkSpec`/`RunManifest` optional
+  `dataset_config` and `target_config` mappings, `eval_run`/`run_benchmark`
+  parameters (explicit arguments and CLI `--config` override declared values),
+  and the shared factory protocol in `evalkit.core.factories` so `@dataset`
+  factories receive runtime config (including injected samples) like `@target`
+  factories.
+- Locked external resources: `ResourceRef` (`resource_id`, `version`, relative
+  `path`, `sha256` `digest`), `BenchmarkSpec.resources`,
+  `RunManifest.resources`, and `evalkit.core.resources.resolve_resource`
+  with path-containment, existence, digest, and duplicate-id fail-closed
+  checks; strict `verify` re-checks recorded resources; CLI `run`/`verify`
+  accept `--resource-base-dir`.
+- Standard target protocol: public `SampleView`, runtime-checkable `Target`
+  (`predict(sample) -> Mapping[str, Any]`), `predict_with_target`, built-in
+  generic test component `target_predict@1.0.0`
+  (`builtin_target_test_ref`, `register_builtin_target_test`; auto-registered
+  in CLI registries), and shared seed helpers in `evalkit.core.seeds`
+  (`runner` keeps compatible re-exports; `target_consumes_seed` checks
+  `predict`).
+
+### Changed
+
+- `evalkit` and `evalkit.core` export `ResourceRef`, `SampleView`, `Target`,
+  `resolve_resource`, `predict_with_target`, `target_predict`,
+  `builtin_target_test_ref`, and `register_builtin_target_test`.
+- Old manifests without the new optional fields still load and verify;
+  `schema_version` remains `1.0.0`; `re_eval` copies the new manifest fields.
+- Package version staged at `1.1.0` (PyPI publication not performed in
+  TASK-017/018/019).
+
 ## [1.0.9] - 2026-12-22
 
 Staged by TASK-016; publish by tagging `v1.0.9` through the release workflow.
@@ -124,6 +203,8 @@ Staged by TASK-016; publish by tagging `v1.0.9` through the release workflow.
   runners, experiment ledger, `rag_qa` and `ie` plugins, optional Slurm runtime
   adapter, and `evalkit` CLI (`run`, `re-eval`, `compare`, `verify`).
 
+[1.2.0]: https://github.com/lanshi17/EvalKit/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/lanshi17/EvalKit/compare/v1.0.9...HEAD
 [1.0.9]: https://github.com/lanshi17/EvalKit/compare/v1.0.8...HEAD
 [1.0.8]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.8
 [1.0.7]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.7
