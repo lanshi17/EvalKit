@@ -140,7 +140,16 @@ class ComponentRegistry:
                 raise ArtifactNotFoundError(f"Artifact not found: {lookup_id}@{lookup_version}")
 
         config = record.metadata.get("config") if isinstance(record.metadata, Mapping) else None
-        actual_digest = sha256_callable(record.target, config=config)
+        resources = (
+            record.metadata.get("resources")
+            if isinstance(record.metadata, Mapping)
+            else None
+        )
+        actual_digest = sha256_callable(
+            record.target,
+            config=config,
+            resources=resources,
+        )
         if not hmac.compare_digest(actual_digest, record.ref.digest):
             raise DigestMismatchError(
                 f"Stored digest for {record.ref.artifact_id}@{record.ref.version} does not "
@@ -250,6 +259,80 @@ def resolve_ref(
     )
 
 
+def resolve_component(
+    component: Any,
+    *,
+    expected_kind: ComponentKind,
+    registry: ComponentRegistry | None = None,
+    strict_lock: bool = False,
+) -> ComponentRecord:
+    """Normalize a decorated callable, ComponentRecord, or ArtifactRef."""
+    if isinstance(component, ComponentRecord):
+        record = component
+        if record.kind != expected_kind:
+            raise SchemaError(
+                f"Expected a {expected_kind} component, got {record.kind}"
+            )
+        config = record.metadata.get("config") if isinstance(record.metadata, Mapping) else None
+        resources = (
+            record.metadata.get("resources")
+            if isinstance(record.metadata, Mapping)
+            else None
+        )
+        actual = sha256_callable(record.target, config=config, resources=resources)
+        if actual != record.ref.digest:
+            raise DigestMismatchError(
+                f"Stored digest for {record.ref.artifact_id}@{record.ref.version} "
+                f"does not match its target: expected {record.ref.digest}, got {actual}",
+                expected=record.ref.digest,
+                actual=actual,
+            )
+        return record
+
+    if isinstance(component, ArtifactRef):
+        active_registry = registry if registry is not None else default_registry
+        return active_registry.resolve_ref(
+            component,
+            kind=expected_kind,
+            strict_lock=strict_lock,
+        )
+
+    if callable(component):
+        ref = getattr(component, "__evalkit_ref__", None)
+        kind = getattr(component, "__evalkit_kind__", None)
+        if not isinstance(ref, ArtifactRef):
+            raise SchemaError(
+                f"A {expected_kind} must be decorated with @{expected_kind} or resolve to a registry record"
+            )
+        if kind != expected_kind:
+            raise SchemaError(
+                f"Expected a {expected_kind} component, got {kind!r}"
+            )
+        metadata = getattr(component, "__evalkit_metadata__", None) or {}
+        config = metadata.get("config") if isinstance(metadata, Mapping) else None
+        resources = (
+            metadata.get("resources") if isinstance(metadata, Mapping) else None
+        )
+        actual = sha256_callable(component, config=config, resources=resources)
+        if actual != ref.digest:
+            raise DigestMismatchError(
+                f"Component digest for {ref.artifact_id}@{ref.version} does not match "
+                f"its callable: expected {ref.digest}, got {actual}",
+                expected=ref.digest,
+                actual=actual,
+            )
+        return ComponentRecord(
+            kind=expected_kind,
+            ref=ref,
+            target=component,
+            metadata=dict(metadata),
+        )
+
+    raise SchemaError(
+        f"Unsupported {expected_kind} component type: {type(component).__name__}"
+    )
+
+
 __all__ = [
     "COMPONENT_KINDS",
     "ComponentKind",
@@ -257,5 +340,6 @@ __all__ = [
     "ComponentRegistry",
     "ENTRYPOINT_GROUP",
     "default_registry",
+    "resolve_component",
     "resolve_ref",
 ]

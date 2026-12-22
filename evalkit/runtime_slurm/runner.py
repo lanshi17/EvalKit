@@ -18,10 +18,10 @@ from evalkit.core import (
     SchemaError,
 )
 from evalkit.core.hashing import canonical_json, sha256_obj
+from evalkit.core.registry import resolve_component
 from evalkit.core.runner import (
     Runner,
     normalize_samples,
-    resolve_component,
 )
 from evalkit.core.contracts import Sample
 

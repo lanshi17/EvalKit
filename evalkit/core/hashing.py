@@ -96,7 +96,39 @@ def sha256_file(path: str | Path, *, chunk_size: int = DEFAULT_CHUNK_SIZE) -> st
     return f"{DIGEST_PREFIX}{hasher.hexdigest()}"
 
 
-def sha256_callable(func: Callable[..., Any], *, config: Any = None) -> str:
+def _normalize_resource_refs(resources: Any) -> list[dict[str, Any]] | None:
+    if resources is None:
+        return None
+    if isinstance(resources, Mapping):
+        resources = [resources]
+    if not isinstance(resources, (list, tuple, set, frozenset)):
+        raise SchemaError("resources must be a sequence of ResourceRef values")
+    normalized: list[dict[str, Any]] = []
+    for item in resources:
+        if hasattr(item, "model_dump"):
+            payload = item.model_dump(mode="json")
+        elif isinstance(item, Mapping):
+            payload = dict(item)
+        else:
+            raise SchemaError("resources must contain ResourceRef values")
+        normalized.append(payload)
+    normalized.sort(
+        key=lambda item: (
+            str(item.get("resource_id", "")),
+            str(item.get("version", "")),
+            str(item.get("path", "")),
+            str(item.get("digest", "")),
+        )
+    )
+    return normalized
+
+
+def sha256_callable(
+    func: Callable[..., Any],
+    *,
+    config: Any = None,
+    resources: Any = None,
+) -> str:
     """Digest a callable's normalized source, optionally bound to its config.
 
     With ``config=None`` the digest covers only the callable source (V1.0
@@ -113,9 +145,18 @@ def sha256_callable(func: Callable[..., Any], *, config: Any = None) -> str:
         raise SchemaError(f"Cannot hash callable source for {target!r}: {exc}") from exc
     normalized = textwrap.dedent(source).encode("utf-8")
     source_digest = _digest_hex(normalized)
-    if config is None:
+    normalized_resources = _normalize_resource_refs(resources)
+    if config is None and normalized_resources is None:
         return source_digest
-    return sha256_obj({"source": source_digest, "config": config})
+    if normalized_resources is None:
+        return sha256_obj({"source": source_digest, "config": config})
+    return sha256_obj(
+        {
+            "source": source_digest,
+            "config": config,
+            "resources": normalized_resources,
+        }
+    )
 
 
 def _require_valid_digest(digest: Any, label: str) -> str:

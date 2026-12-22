@@ -12,19 +12,32 @@ import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from .contracts import ArtifactRef, ExecutionRecord, Sample, Status, sample_fingerprint
-from .errors import DigestMismatchError, SchemaError
-from .hashing import canonical_json, sha256_callable, sha256_obj
+from .contracts import (
+    ArtifactRef,
+    ExecutionRecord,
+    Sample,
+    SampleView,
+    Status,
+    sample_fingerprint,
+)
+from .errors import SchemaError
+from .hashing import canonical_json, sha256_obj
 from .registry import (
-    ComponentKind,
     ComponentRecord,
     ComponentRegistry,
-    default_registry,
+    resolve_component,
+)
+from .seeds import (
+    call_with_seed,
+    current_seed_context,
+    derive_sample_seed,
+    seed_context,
+    target_consumes_seed,
+    test_consumes_seed,
 )
 
 if TYPE_CHECKING:
@@ -33,47 +46,6 @@ if TYPE_CHECKING:
 RunnerName = Literal["local", "mp"]
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_SEED_CONTEXT: ContextVar[dict[str, int] | None] = ContextVar(
-    "evalkit_seed_context",
-    default=None,
-)
-
-
-class _SampleView(Mapping[str, Any]):
-    """Read-only sample view supporting both attribute and mapping access."""
-
-    def __init__(self, sample: Sample) -> None:
-        self._sample = sample
-
-    @property
-    def sample_id(self) -> str:
-        return self._sample.sample_id
-
-    @property
-    def input(self) -> dict[str, Any]:
-        return self._sample.input
-
-    @property
-    def reference(self) -> dict[str, Any] | None:
-        return self._sample.reference
-
-    @property
-    def metadata(self) -> dict[str, Any]:
-        return self._sample.metadata
-
-    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return self._sample.model_dump(*args, **kwargs)
-
-    def __getitem__(self, key: str) -> Any:
-        if key in ("sample_id", "input", "reference", "metadata"):
-            return getattr(self, key)
-        raise KeyError(key)
-
-    def __iter__(self):
-        return iter(("sample_id", "input", "reference", "metadata"))
-
-    def __len__(self) -> int:
-        return 4
 
 
 def normalize_samples(
@@ -104,90 +76,9 @@ def normalize_samples(
     return samples
 
 
-def derive_sample_seed(seed: int, sample_id: str) -> int:
-    """Derive a deterministic 32-bit per-sample seed from a run seed."""
-    if isinstance(seed, bool) or not isinstance(seed, int):
-        raise SchemaError("seed must be an integer")
-    digest = sha256_obj({"seed": seed, "sample_id": sample_id})
-    return int(digest.split(":", 1)[1][:8], 16)
-
-
-def _seed_parameter_support(func: Callable[..., Any]) -> tuple[bool, bool]:
-    try:
-        parameters = inspect.signature(func).parameters
-    except (TypeError, ValueError):
-        return False, False
-    return ("seed" in parameters, "sample_seed" in parameters)
-
-
-def current_seed_context() -> dict[str, int] | None:
-    """Return the active ``{"seed", "sample_seed"}`` context for this execution."""
-    value = _SEED_CONTEXT.get()
-    return dict(value) if value is not None else None
-
-
-def test_consumes_seed(test_fn: Callable[..., Any]) -> bool:
-    """Return whether a callable explicitly declares a ``seed`` or ``sample_seed`` parameter."""
-    wants_seed, wants_sample_seed = _seed_parameter_support(test_fn)
-    return wants_seed or wants_sample_seed
-
-
-def target_consumes_seed(target: Any) -> bool:
-    """Return whether a target declares seed context via parameters or explicit protocol."""
-    if getattr(target, "__evalkit_seed_consumed__", False):
-        return True
-    if callable(target) and test_consumes_seed(target):
-        return True
-    for attribute in ("run", "query", "extract"):
-        method = getattr(target, attribute, None)
-        if callable(method) and test_consumes_seed(method):
-            return True
-    return False
-
-
-def call_with_seed(
-    func: Callable[..., Any],
-    *args: Any,
-    seed: int | None = None,
-    sample_seed: int | None = None,
-) -> Any:
-    """Call ``func`` with explicit seed arguments when its signature declares them."""
-    if seed is None:
-        return func(*args)
-    try:
-        parameters = list(inspect.signature(func).parameters.values())
-    except (TypeError, ValueError):
-        return func(*args)
-    kwargs: dict[str, Any] = {}
-    positional = list(args)
-    positional_only = [
-        parameter
-        for parameter in parameters
-        if parameter.kind == inspect.Parameter.POSITIONAL_ONLY
-    ]
-    if positional_only:
-        remaining = positional_only[len(positional):]
-        if remaining and not all(
-            parameter.name in ("seed", "sample_seed") for parameter in remaining
-        ):
-            return func(*args)
-        for parameter in remaining:
-            positional.append(seed if parameter.name == "seed" else sample_seed)
-    for parameter in parameters:
-        if parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
-            continue
-        if parameter.name == "seed":
-            kwargs["seed"] = seed
-        elif parameter.name == "sample_seed":
-            kwargs["sample_seed"] = sample_seed
-    if not kwargs and len(positional) == len(args):
-        return func(*args)
-    return func(*positional, **kwargs)
-
-
 def _invoke_test(
     test_fn: Callable[..., Any],
-    sample_view: _SampleView,
+    sample_view: SampleView,
     target: Any,
     *,
     seed: int | None,
@@ -199,72 +90,6 @@ def _invoke_test(
         target,
         seed=seed,
         sample_seed=sample_seed,
-    )
-
-
-def resolve_component(
-    component: Any,
-    *,
-    expected_kind: ComponentKind,
-    registry: ComponentRegistry | None = None,
-    strict_lock: bool = False,
-) -> ComponentRecord:
-    """Normalize a decorated callable, ComponentRecord, or ArtifactRef."""
-    if isinstance(component, ComponentRecord):
-        record = component
-        if record.kind != expected_kind:
-            raise SchemaError(
-                f"Expected a {expected_kind} component, got {record.kind}"
-            )
-        config = record.metadata.get("config") if isinstance(record.metadata, Mapping) else None
-        actual = sha256_callable(record.target, config=config)
-        if actual != record.ref.digest:
-            raise DigestMismatchError(
-                f"Stored digest for {record.ref.artifact_id}@{record.ref.version} "
-                f"does not match its target: expected {record.ref.digest}, got {actual}",
-                expected=record.ref.digest,
-                actual=actual,
-            )
-        return record
-
-    if isinstance(component, ArtifactRef):
-        active_registry = registry if registry is not None else default_registry
-        return active_registry.resolve_ref(
-            component,
-            kind=expected_kind,
-            strict_lock=strict_lock,
-        )
-
-    if callable(component):
-        ref = getattr(component, "__evalkit_ref__", None)
-        kind = getattr(component, "__evalkit_kind__", None)
-        if not isinstance(ref, ArtifactRef):
-            raise SchemaError(
-                f"A {expected_kind} must be decorated with @{expected_kind} or resolve to a registry record"
-            )
-        if kind != expected_kind:
-            raise SchemaError(
-                f"Expected a {expected_kind} component, got {kind!r}"
-            )
-        metadata = getattr(component, "__evalkit_metadata__", None) or {}
-        config = metadata.get("config") if isinstance(metadata, Mapping) else None
-        actual = sha256_callable(component, config=config)
-        if actual != ref.digest:
-            raise DigestMismatchError(
-                f"Component digest for {ref.artifact_id}@{ref.version} does not match "
-                f"its callable: expected {ref.digest}, got {actual}",
-                expected=ref.digest,
-                actual=actual,
-            )
-        return ComponentRecord(
-            kind=expected_kind,
-            ref=ref,
-            target=component,
-            metadata=dict(metadata),
-        )
-
-    raise SchemaError(
-        f"Unsupported {expected_kind} component type: {type(component).__name__}"
     )
 
 
@@ -338,21 +163,14 @@ def _execute_test(
         sample_seed = (
             derive_sample_seed(seed, sample.sample_id) if seed is not None else None
         )
-        context_handle = _SEED_CONTEXT.set(
-            {"seed": seed, "sample_seed": sample_seed}
-            if seed is not None and sample_seed is not None
-            else None
-        )
-        try:
+        with seed_context(seed, sample_seed):
             result = _invoke_test(
                 test_fn,
-                _SampleView(sample),
+                SampleView(sample),
                 target,
                 seed=seed,
                 sample_seed=sample_seed,
             )
-        finally:
-            _SEED_CONTEXT.reset(context_handle)
         latency_ms = (time.perf_counter() - started) * 1000.0
         if inspect.isawaitable(result):
             raise SchemaError("Async tests are not supported by the local runners")
@@ -390,9 +208,18 @@ def _mp_worker(
     target: Any,
     trace_path: Path | None,
     seed: int | None = None,
+    max_retries: int = 0,
+    retry_backoff_s: float = 0.0,
 ) -> None:
     try:
-        outcome = _execute_test(test_fn, sample, target, trace_path, seed=seed)
+        attempts = 0
+        while True:
+            outcome = _execute_test(test_fn, sample, target, trace_path, seed=seed)
+            if outcome.status != "failed" or attempts >= max_retries:
+                break
+            attempts += 1
+            if retry_backoff_s:
+                time.sleep(retry_backoff_s)
         payload = {
             "status": outcome.status,
             "prediction": outcome.prediction,
@@ -431,6 +258,8 @@ class Runner(ABC):
         timeout: float | None = None,
         trace_dir: str | Path | None = None,
         max_workers: int | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.0,
     ) -> None:
         if timeout is not None:
             if timeout_s is not None and timeout_s != timeout:
@@ -449,21 +278,45 @@ class Runner(ABC):
             if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
                 raise SchemaError("timeout_s must be a positive number or None")
             timeout_s = float(timeout_s)
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise SchemaError("max_retries must be a non-negative integer")
+        if (
+            isinstance(retry_backoff_s, bool)
+            or not isinstance(retry_backoff_s, (int, float))
+            or retry_backoff_s < 0
+        ):
+            raise SchemaError("retry_backoff_s must be a non-negative number")
         self.concurrency = concurrency
         self.max_workers = concurrency
         self.timeout_s = timeout_s
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
+        self.max_retries = max_retries
+        self.retry_backoff_s = float(retry_backoff_s)
+        self._cancel_event = threading.Event()
         self.last_seed_consumed = False
+
+    def cancel(self) -> None:
+        """Request cooperative cancellation of pending/active sample work."""
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def _reset_cancellation(self) -> None:
+        self._cancel_event.clear()
 
     @property
     def runtime_config_digest(self) -> str:
-        return sha256_obj(
-            {
-                "runtime_name": self.runtime_name,
-                "concurrency": self.concurrency,
-                "timeout_s": self.timeout_s,
-            }
-        )
+        payload: dict[str, Any] = {
+            "runtime_name": self.runtime_name,
+            "concurrency": self.concurrency,
+            "timeout_s": self.timeout_s,
+        }
+        if self.max_retries:
+            payload["max_retries"] = self.max_retries
+        if self.retry_backoff_s:
+            payload["retry_backoff_s"] = self.retry_backoff_s
+        return sha256_obj(payload)
 
     def run(
         self,
@@ -481,6 +334,7 @@ class Runner(ABC):
     ) -> list[ExecutionRecord]:
         if not isinstance(run_id, str) or not run_id:
             raise SchemaError("run_id must be a non-empty string")
+        self._reset_cancellation()
         if seed is not None and (
             isinstance(seed, bool) or not isinstance(seed, int)
         ):
@@ -619,6 +473,15 @@ class Runner(ABC):
     ) -> None:
         raise NotImplementedError
 
+    def _cancelled_outcome(self) -> _Outcome:
+        return _Outcome(
+            status="failed",
+            error={
+                "type": "Cancelled",
+                "message": "Run cancelled before sample execution completed",
+            },
+        )
+
 
 def _safe_name(value: str) -> str:
     cleaned = _SAFE_NAME_RE.sub("_", value).strip("._")
@@ -656,21 +519,38 @@ class LocalRunner(Runner):
             sample: Sample,
             trace_path: Path | None,
         ) -> None:
-            try:
-                outcome = _execute_test(
-                    test_fn,
-                    sample,
-                    target,
-                    trace_path,
-                    seed=seed,
-                )
-            except BaseException as exc:  # noqa: BLE001 - keep scheduler responsive
-                outcome = _Outcome(status="failed", error=_error_payload(exc))
+            attempts = 0
+            while True:
+                try:
+                    outcome = _execute_test(
+                        test_fn,
+                        sample,
+                        target,
+                        trace_path,
+                        seed=seed,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - keep scheduler responsive
+                    outcome = _Outcome(status="failed", error=_error_payload(exc))
+                if (
+                    outcome.status != "failed"
+                    or attempts >= self.max_retries
+                    or self._cancel_event.is_set()
+                ):
+                    break
+                attempts += 1
+                if self.retry_backoff_s:
+                    time.sleep(self.retry_backoff_s)
             active_outcome[index] = outcome
             completions.put(index)
 
         while work or active:
-            while work and len(active) < self.concurrency:
+            if self._cancel_event.is_set():
+                while work:
+                    index, _sample, _trace_path = work.popleft()
+                    on_result(index, self._cancelled_outcome())
+                if not active:
+                    break
+            while work and not self._cancel_event.is_set() and len(active) < self.concurrency:
                 index, sample, trace_path = work.popleft()
                 thread = threading.Thread(
                     target=worker,
@@ -700,7 +580,9 @@ class LocalRunner(Runner):
 
             if not active and not work:
                 break
-            if work and len(active) < self.concurrency:
+            if not active:
+                continue
+            if work and not self._cancel_event.is_set() and len(active) < self.concurrency:
                 continue
 
             deadlines = [
@@ -735,6 +617,8 @@ class MultiprocessingRunner(Runner):
         trace_dir: str | Path | None = None,
         max_workers: int | None = None,
         start_method: str | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.0,
     ) -> None:
         super().__init__(
             concurrency,
@@ -742,6 +626,8 @@ class MultiprocessingRunner(Runner):
             timeout=timeout,
             trace_dir=trace_dir,
             max_workers=max_workers,
+            max_retries=max_retries,
+            retry_backoff_s=retry_backoff_s,
         )
         if start_method is not None:
             self._context = multiprocessing.get_context(start_method)
@@ -765,12 +651,38 @@ class MultiprocessingRunner(Runner):
         active: dict[int, tuple[Any, Any, float]] = {}
 
         while work or active:
-            while work and len(active) < self.concurrency:
+            if self._cancel_event.is_set():
+                while work:
+                    index, _sample, _trace_path = work.popleft()
+                    on_result(index, self._cancelled_outcome())
+                for index, (process, recv_conn, _started_at) in list(active.items()):
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(timeout=1.0)
+                        if process.is_alive():
+                            process.kill()
+                            process.join()
+                    try:
+                        recv_conn.close()
+                    except OSError:
+                        pass
+                    active.pop(index)
+                    on_result(index, self._cancelled_outcome())
+            while work and not self._cancel_event.is_set() and len(active) < self.concurrency:
                 index, sample, trace_path = work.popleft()
                 recv_conn, send_conn = self._context.Pipe(duplex=False)
                 process = self._context.Process(
                     target=_mp_worker,
-                    args=(send_conn, sample, test_fn, target, trace_path, seed),
+                    args=(
+                        send_conn,
+                        sample,
+                        test_fn,
+                        target,
+                        trace_path,
+                        seed,
+                        self.max_retries,
+                        self.retry_backoff_s,
+                    ),
                 )
                 process.start()
                 send_conn.close()

@@ -10,12 +10,12 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from .contracts import ArtifactRef, SCHEMA_VERSION
+from .contracts import ArtifactRef, ResourceRef, SCHEMA_VERSION
 from .errors import SchemaError
+from .factories import normalize_runtime_config
 from .ledger import EvalRunResult, eval_run
 from .report import _normalize_aggregator
-from .registry import ComponentRegistry, default_registry
-from .runner import resolve_component
+from .registry import ComponentRegistry, default_registry, resolve_component
 from .targets import call_target_builder
 
 BenchmarkFormat = Literal["auto", "yaml", "json"]
@@ -38,6 +38,9 @@ class BenchmarkSpec(BaseModel):
     judge_config: dict[str, Any] | None = None
     target_fingerprint: str | None = None
     strict_lock: bool = True
+    resources: list[ResourceRef] = Field(default_factory=list)
+    dataset_config: dict[str, Any] | None = None
+    target_config: dict[str, Any] | None = None
 
     @field_validator("benchmark_id")
     @classmethod
@@ -66,6 +69,25 @@ class BenchmarkSpec(BaseModel):
                 "declarative benchmarks are archive mode and require strict_lock=true"
             )
         return value
+
+    @field_validator("resources")
+    @classmethod
+    def _unique_resource_ids(cls, value: list[ResourceRef]) -> list[ResourceRef]:
+        ids = [ref.resource_id for ref in value]
+        duplicates = sorted({resource_id for resource_id in ids if ids.count(resource_id) > 1})
+        if duplicates:
+            raise ValueError(
+                f"resources must have unique resource_id values: {duplicates}"
+            )
+        return value
+
+    @field_validator("dataset_config", "target_config")
+    @classmethod
+    def _canonical_config(
+        cls,
+        value: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        return normalize_runtime_config(value, label="Benchmark runtime config")
 
 
 def _validate_spec(payload: Any) -> BenchmarkSpec:
@@ -184,6 +206,8 @@ def run_benchmark(
     target: Any = None,
     target_ref: ArtifactRef | None = None,
     target_config: Mapping[str, Any] | None = None,
+    dataset_config: Mapping[str, Any] | None = None,
+    resource_base_dir: str | Path | None = None,
     seeds: list[int] | None = None,
     ledger: Any = None,
     registry: ComponentRegistry | None = None,
@@ -191,6 +215,8 @@ def run_benchmark(
     runtime: Literal["local", "mp"] | None = None,
     concurrency: int | None = None,
     timeout_s: float | None = None,
+    max_retries: int | None = None,
+    retry_backoff_s: float | None = None,
     trace_dir: str | Path | None = None,
     run_id: str | None = None,
     judge_config: dict[str, Any] | None = None,
@@ -198,6 +224,14 @@ def run_benchmark(
     aggregator: Any = None,
 ) -> EvalRunResult:
     spec = load_benchmark(benchmark)
+    effective_dataset_config = normalize_runtime_config(
+        dataset_config if dataset_config is not None else spec.dataset_config,
+        label="dataset_config",
+    )
+    effective_target_config = normalize_runtime_config(
+        target_config if target_config is not None else spec.target_config,
+        label="target_config",
+    )
     active_registry = registry if registry is not None else default_registry
     evaluator_records = [
         resolve_component(
@@ -234,7 +268,10 @@ def run_benchmark(
             registry=active_registry,
             strict_lock=True,
         )
-        resolved_target = call_target_builder(target_record.target, target_config)
+        resolved_target = call_target_builder(
+            target_record.target,
+            effective_target_config,
+        )
         resolved_target_ref = target_record.ref
     return eval_run(
         dataset=spec.dataset,
@@ -251,6 +288,8 @@ def run_benchmark(
         strict_lock=True,
         run_id=run_id,
         timeout_s=timeout_s,
+        max_retries=max_retries,
+        retry_backoff_s=retry_backoff_s,
         concurrency=concurrency,
         trace_dir=trace_dir,
         judge_config=judge_config if judge_config is not None else spec.judge_config,
@@ -259,6 +298,10 @@ def run_benchmark(
             if target_fingerprint is not None
             else spec.target_fingerprint
         ),
+        dataset_config=effective_dataset_config,
+        target_config=effective_target_config,
+        resources=spec.resources,
+        resource_base_dir=resource_base_dir,
         aggregator=effective_aggregator,
     )
 

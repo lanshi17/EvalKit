@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .errors import DigestMismatchError
 from .hashing import sha256_obj
@@ -17,6 +17,8 @@ Status = Literal["ok", "partial", "failed", "timeout"]
 Direction = Literal["maximize", "minimize"]
 MissingPolicy = Literal["nan", "zero", "skip", "error"]
 Aggregation = Literal["mean", "micro_f1", "macro_f1", "weighted_mean"]
+EmptyPolicy = Literal["skipped", "zero", "one", "error"]
+ZeroDenominatorPolicy = Literal["auto", "error", "zero", "one", "skipped"]
 
 SCHEMA_VERSION = "1.0.0"
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -57,6 +59,87 @@ class Sample(_StrictModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class SampleView(Mapping[str, Any]):
+    """Read-only sample view supporting both attribute and mapping access."""
+
+    def __init__(self, sample: Sample) -> None:
+        self._sample = sample
+
+    @property
+    def sample_id(self) -> str:
+        return self._sample.sample_id
+
+    @property
+    def input(self) -> dict[str, Any]:
+        return self._sample.input
+
+    @property
+    def reference(self) -> dict[str, Any] | None:
+        return self._sample.reference
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return self._sample.metadata
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._sample.model_dump(*args, **kwargs)
+
+    def __getitem__(self, key: str) -> Any:
+        if key in ("sample_id", "input", "reference", "metadata"):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(("sample_id", "input", "reference", "metadata"))
+
+    def __len__(self) -> int:
+        return 4
+
+
+class ResourceRef(_FrozenStrictModel):
+    """Locked reference to an external file resource resolved by core."""
+
+    resource_id: str = Field(pattern=r"^[a-z0-9_.-]+$")
+    version: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+    digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    schema_version: str = SCHEMA_VERSION
+
+    @field_validator("version")
+    @classmethod
+    def _non_empty_version(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("ResourceRef.version must not be blank")
+        return value
+
+    @field_validator("path")
+    @classmethod
+    def _relative_path(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("ResourceRef.path must not be blank")
+        if value.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", value):
+            raise ValueError("ResourceRef.path must be relative")
+        parts = value.replace("\\", "/").split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise ValueError(
+                "ResourceRef.path must not contain empty, '.' or '..' segments"
+            )
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_digest_fail_closed(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "digest" in data:
+            digest = data["digest"]
+            if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+                raise DigestMismatchError(
+                    "ResourceRef.digest must match 'sha256:<64 lowercase hex characters>'",
+                    expected=None,
+                    actual=digest if isinstance(digest, str) else repr(digest),
+                )
+        return data
+
+
 class ExecutionRecord(_StrictModel):
     schema_version: str = SCHEMA_VERSION
     run_id: str
@@ -92,12 +175,17 @@ class MetricSpec(_FrozenStrictModel):
     value_range: tuple[float, float] = (0.0, 1.0)
     missing_policy: MissingPolicy = "skip"
     aggregation: Aggregation = "mean"
+    weight_key: str = "weight"
+    empty_policy: EmptyPolicy = "skipped"
+    zero_denominator_policy: ZeroDenominatorPolicy = "auto"
 
     @model_validator(mode="after")
     def _validate_value_range(self) -> "MetricSpec":
         low, high = self.value_range
         if not (math.isfinite(low) and math.isfinite(high)) or low > high:
             raise ValueError("value_range must be finite with low <= high")
+        if not self.weight_key.strip():
+            raise ValueError("weight_key must not be blank")
         return self
 
 
@@ -146,6 +234,9 @@ class RunManifest(_FrozenStrictModel):
     runtime_config_digest: str
     env_digest: str
     judge_config: dict[str, Any] | None = None
+    dataset_config: dict[str, Any] | None = None
+    target_config: dict[str, Any] | None = None
+    resources: list[ResourceRef] = Field(default_factory=list)
 
 
 def sample_fingerprint(
@@ -176,6 +267,7 @@ __all__ = [
     "Aggregation",
     "ArtifactRef",
     "Direction",
+    "EmptyPolicy",
     "EvaluationRecord",
     "ExecutionRecord",
     "MetricReport",
@@ -183,10 +275,13 @@ __all__ = [
     "MetricSpec",
     "MissingPolicy",
     "Report",
+    "ResourceRef",
     "RunManifest",
     "SCHEMA_VERSION",
     "Sample",
+    "SampleView",
     "Status",
+    "ZeroDenominatorPolicy",
     "dataset_content_digest",
     "sample_fingerprint",
 ]
