@@ -208,9 +208,18 @@ def _mp_worker(
     target: Any,
     trace_path: Path | None,
     seed: int | None = None,
+    max_retries: int = 0,
+    retry_backoff_s: float = 0.0,
 ) -> None:
     try:
-        outcome = _execute_test(test_fn, sample, target, trace_path, seed=seed)
+        attempts = 0
+        while True:
+            outcome = _execute_test(test_fn, sample, target, trace_path, seed=seed)
+            if outcome.status != "failed" or attempts >= max_retries:
+                break
+            attempts += 1
+            if retry_backoff_s:
+                time.sleep(retry_backoff_s)
         payload = {
             "status": outcome.status,
             "prediction": outcome.prediction,
@@ -249,6 +258,8 @@ class Runner(ABC):
         timeout: float | None = None,
         trace_dir: str | Path | None = None,
         max_workers: int | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.0,
     ) -> None:
         if timeout is not None:
             if timeout_s is not None and timeout_s != timeout:
@@ -267,21 +278,45 @@ class Runner(ABC):
             if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
                 raise SchemaError("timeout_s must be a positive number or None")
             timeout_s = float(timeout_s)
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise SchemaError("max_retries must be a non-negative integer")
+        if (
+            isinstance(retry_backoff_s, bool)
+            or not isinstance(retry_backoff_s, (int, float))
+            or retry_backoff_s < 0
+        ):
+            raise SchemaError("retry_backoff_s must be a non-negative number")
         self.concurrency = concurrency
         self.max_workers = concurrency
         self.timeout_s = timeout_s
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
+        self.max_retries = max_retries
+        self.retry_backoff_s = float(retry_backoff_s)
+        self._cancel_event = threading.Event()
         self.last_seed_consumed = False
+
+    def cancel(self) -> None:
+        """Request cooperative cancellation of pending/active sample work."""
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def _reset_cancellation(self) -> None:
+        self._cancel_event.clear()
 
     @property
     def runtime_config_digest(self) -> str:
-        return sha256_obj(
-            {
-                "runtime_name": self.runtime_name,
-                "concurrency": self.concurrency,
-                "timeout_s": self.timeout_s,
-            }
-        )
+        payload: dict[str, Any] = {
+            "runtime_name": self.runtime_name,
+            "concurrency": self.concurrency,
+            "timeout_s": self.timeout_s,
+        }
+        if self.max_retries:
+            payload["max_retries"] = self.max_retries
+        if self.retry_backoff_s:
+            payload["retry_backoff_s"] = self.retry_backoff_s
+        return sha256_obj(payload)
 
     def run(
         self,
@@ -299,6 +334,7 @@ class Runner(ABC):
     ) -> list[ExecutionRecord]:
         if not isinstance(run_id, str) or not run_id:
             raise SchemaError("run_id must be a non-empty string")
+        self._reset_cancellation()
         if seed is not None and (
             isinstance(seed, bool) or not isinstance(seed, int)
         ):
@@ -437,6 +473,15 @@ class Runner(ABC):
     ) -> None:
         raise NotImplementedError
 
+    def _cancelled_outcome(self) -> _Outcome:
+        return _Outcome(
+            status="failed",
+            error={
+                "type": "Cancelled",
+                "message": "Run cancelled before sample execution completed",
+            },
+        )
+
 
 def _safe_name(value: str) -> str:
     cleaned = _SAFE_NAME_RE.sub("_", value).strip("._")
@@ -474,21 +519,38 @@ class LocalRunner(Runner):
             sample: Sample,
             trace_path: Path | None,
         ) -> None:
-            try:
-                outcome = _execute_test(
-                    test_fn,
-                    sample,
-                    target,
-                    trace_path,
-                    seed=seed,
-                )
-            except BaseException as exc:  # noqa: BLE001 - keep scheduler responsive
-                outcome = _Outcome(status="failed", error=_error_payload(exc))
+            attempts = 0
+            while True:
+                try:
+                    outcome = _execute_test(
+                        test_fn,
+                        sample,
+                        target,
+                        trace_path,
+                        seed=seed,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - keep scheduler responsive
+                    outcome = _Outcome(status="failed", error=_error_payload(exc))
+                if (
+                    outcome.status != "failed"
+                    or attempts >= self.max_retries
+                    or self._cancel_event.is_set()
+                ):
+                    break
+                attempts += 1
+                if self.retry_backoff_s:
+                    time.sleep(self.retry_backoff_s)
             active_outcome[index] = outcome
             completions.put(index)
 
         while work or active:
-            while work and len(active) < self.concurrency:
+            if self._cancel_event.is_set():
+                while work:
+                    index, _sample, _trace_path = work.popleft()
+                    on_result(index, self._cancelled_outcome())
+                if not active:
+                    break
+            while work and not self._cancel_event.is_set() and len(active) < self.concurrency:
                 index, sample, trace_path = work.popleft()
                 thread = threading.Thread(
                     target=worker,
@@ -518,7 +580,9 @@ class LocalRunner(Runner):
 
             if not active and not work:
                 break
-            if work and len(active) < self.concurrency:
+            if not active:
+                continue
+            if work and not self._cancel_event.is_set() and len(active) < self.concurrency:
                 continue
 
             deadlines = [
@@ -553,6 +617,8 @@ class MultiprocessingRunner(Runner):
         trace_dir: str | Path | None = None,
         max_workers: int | None = None,
         start_method: str | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.0,
     ) -> None:
         super().__init__(
             concurrency,
@@ -560,6 +626,8 @@ class MultiprocessingRunner(Runner):
             timeout=timeout,
             trace_dir=trace_dir,
             max_workers=max_workers,
+            max_retries=max_retries,
+            retry_backoff_s=retry_backoff_s,
         )
         if start_method is not None:
             self._context = multiprocessing.get_context(start_method)
@@ -583,12 +651,38 @@ class MultiprocessingRunner(Runner):
         active: dict[int, tuple[Any, Any, float]] = {}
 
         while work or active:
-            while work and len(active) < self.concurrency:
+            if self._cancel_event.is_set():
+                while work:
+                    index, _sample, _trace_path = work.popleft()
+                    on_result(index, self._cancelled_outcome())
+                for index, (process, recv_conn, _started_at) in list(active.items()):
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(timeout=1.0)
+                        if process.is_alive():
+                            process.kill()
+                            process.join()
+                    try:
+                        recv_conn.close()
+                    except OSError:
+                        pass
+                    active.pop(index)
+                    on_result(index, self._cancelled_outcome())
+            while work and not self._cancel_event.is_set() and len(active) < self.concurrency:
                 index, sample, trace_path = work.popleft()
                 recv_conn, send_conn = self._context.Pipe(duplex=False)
                 process = self._context.Process(
                     target=_mp_worker,
-                    args=(send_conn, sample, test_fn, target, trace_path, seed),
+                    args=(
+                        send_conn,
+                        sample,
+                        test_fn,
+                        target,
+                        trace_path,
+                        seed,
+                        self.max_retries,
+                        self.retry_backoff_s,
+                    ),
                 )
                 process.start()
                 send_conn.close()

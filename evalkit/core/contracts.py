@@ -17,6 +17,8 @@ Status = Literal["ok", "partial", "failed", "timeout"]
 Direction = Literal["maximize", "minimize"]
 MissingPolicy = Literal["nan", "zero", "skip", "error"]
 Aggregation = Literal["mean", "micro_f1", "macro_f1", "weighted_mean"]
+EmptyPolicy = Literal["skipped", "zero", "one", "error"]
+ZeroDenominatorPolicy = Literal["auto", "error", "zero", "one", "skipped"]
 
 SCHEMA_VERSION = "1.0.0"
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -173,12 +175,17 @@ class MetricSpec(_FrozenStrictModel):
     value_range: tuple[float, float] = (0.0, 1.0)
     missing_policy: MissingPolicy = "skip"
     aggregation: Aggregation = "mean"
+    weight_key: str = "weight"
+    empty_policy: EmptyPolicy = "skipped"
+    zero_denominator_policy: ZeroDenominatorPolicy = "auto"
 
     @model_validator(mode="after")
     def _validate_value_range(self) -> "MetricSpec":
         low, high = self.value_range
         if not (math.isfinite(low) and math.isfinite(high)) or low > high:
             raise ValueError("value_range must be finite with low <= high")
+        if not self.weight_key.strip():
+            raise ValueError("weight_key must not be blank")
         return self
 
 
@@ -260,6 +267,7 @@ __all__ = [
     "Aggregation",
     "ArtifactRef",
     "Direction",
+    "EmptyPolicy",
     "EvaluationRecord",
     "ExecutionRecord",
     "MetricReport",
@@ -273,6 +281,7 @@ __all__ = [
     "Sample",
     "SampleView",
     "Status",
+    "ZeroDenominatorPolicy",
     "dataset_content_digest",
     "sample_fingerprint",
 ]

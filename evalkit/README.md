@@ -22,6 +22,8 @@ pip install "evalkit-core[slurm]"
 - **Locked target adapters**: `@target` factories registered as `target` components; decorator `config=` locks component identity (digest) while runtime config comes from `--config`/`run_benchmark(target_config=...)`; declarative Benchmarks can lock `target` refs and CLI resolves plugin targets without a local wrapper script.
 - **Runtime configs and locked resources**: `@dataset`/`@target` factories accept runtime config (`dataset_config`/`target_config` in Benchmarks and manifests); external assets are declared as `ResourceRef` path/version/SHA-256 locks resolved fail-closed by core.
 - **Standard target protocol**: `Target.predict(sample)` plus the built-in `target_predict` test component and `predict_with_target` helper unify sample access, seed forwarding, usage/trace handling, and target fingerprints.
+- **Rich aggregation and paired compare**: custom aggregators can receive `AggregatorRecord` context, `MetricSpec` exposes `weight_key`/`empty_policy`/`zero_denominator_policy`, and two-run `compare` reports sample-level paired diffs with CI.
+- **Governance and infrastructure**: `evalkit lock`, `evalkit validate`, `evalkit components`, public `collect_components`/`register_components`, runner retry/cancel hooks, optional `evalkit.remote.HttpTarget`, and `ContentAddressedStore`.
 - **Official V1 plugins**: `rag_qa` (`retrieval_only`, `generation_only`, `e2e`) and `ie` (NER, relations, attributes, nested JSON with explicit alias maps).
 - **Optional Slurm extension**: deterministic job scripts, Job Array recovery, dry-run manifest parity.
 - **CLI**: `evalkit run`, `re-eval`, `compare`, and fail-closed `verify`.

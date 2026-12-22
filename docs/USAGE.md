@@ -481,6 +481,34 @@ result = eval_run(
 - `predict_with_target` 仅向声明 `seed`/`sample_seed` 的目标方法转发 seed；预测非映射或异步结果抛 `SchemaError`；`usage`/`trace` 保留键原样交由 runner 按既有约定消费；目标指纹仍按 `__evalkit_fingerprint__`/`fingerprint`/ref digest 解析。
 - 内置通用 test 组件 `target_predict@1.0.0`：`builtin_target_test_ref()` 返回锁定 `ArtifactRef`（可在 Benchmark YAML 中引用），`register_builtin_target_test(registry=None)` 注册到指定 registry；CLI registry 会自动注册它，因此插件/脚本无需再写通用预测 test 样板。内置 test 在 runner seed 上下文中读取 `current_seed_context()` 并转发 seed；`target_consumes_seed` 同时检查目标的 `predict` 方法。
 
+#### 富聚合器与策略（1.2.0）
+
+```python
+from evalkit.core import AggregatorRecord, aggregator
+
+
+@aggregator("group_mean", version="1.0.0")
+def group_mean(records: list[AggregatorRecord]):
+    # records 含 sample_id/status/score/details/sample_metadata/input/reference
+    dev = [item.score for item in records if item.sample_metadata.get("split") == "dev"]
+    return {"score": sum(dev) / len(dev), "details": {"n": len(dev)}}
+```
+
+- 聚合器签名首个参数名为 `records` 时接收 `AggregatorRecord` 列表；否则保持旧 `scores`（`list[float]`）接口；`MetricReport.details.aggregator_interface` 为 `records` 或 `scores`。
+- `MetricSpec`/`@metric` 支持：
+  - `weight_key="weight"`：`weighted_mean` 从每个结果的 `details[weight_key]` 读取权重；
+  - `empty_policy="skipped"`：有效分数为空时取 `skipped`（默认）/`zero`/`one`/`error`；
+  - `zero_denominator_policy="auto"`：零分母时取 `auto`（`weighted_mean` 报错、`micro_f1` 返回 `0.0`）/`error`/`zero`/`one`/`skipped`。
+- `compare` 恰好两个 run 时每指标新增 `paired`：`definition="candidate - baseline"`、`baseline_run_id`/`candidate_run_id`、匹配 `sample_ids`、`n`、`mean_diff`、`std`、`ci95_low`/`ci95_high`；单 run 或 ≥3 run 为 `null`。
+
+#### 资源组件、发现 API、重试/远程 target 与存储（1.2.0）
+
+- `@metric`/`@evaluator`/`@aggregator` 可传 `resources=[resource_ref, ...]`：资源按排序进入 `sha256_callable(..., resources=...)` 组件 digest，并在运行前合并校验写入 `RunManifest.resources`；同一 `resource_id` 冲突 fail-closed。`ResourceResolver(base_dir=...).load(ref, loader)` 按 digest 缓存结果，`closure(refs)` 返回 `{resource_id: path}`。
+- `collect_components(module_or_package)` / `register_components(registry, *sources)` 提供公共组件发现与批量注册（避免手写私有 attr 列表）。
+- `LocalRunner`/`MultiprocessingRunner` 支持 `max_retries`、`retry_backoff_s`（CLI `--max-retries`/`--retry-backoff-s`）与 `cancel()`；失败样本按指数退避重试，取消时待执行样本记 `Cancelled`，非默认重试设置进入 runtime config digest。
+- 可选 `evalkit.remote.HttpTarget(base_url, health_url=..., max_retries=..., retry_backoff_s=...)`：标准 `predict(sample, seed=..., sample_seed=...)`，请求携带确定性 `X-EvalKit-Request-Id`，`preflight()` 检查 `health_url`，429/5xx/网络错误重试并抛出带 `category` 的 `RemoteTargetError`。
+- 可选 `ContentAddressedStore(root)`：`put_bytes`/`put_file`/`verify`/`read_bytes`/`export`/`snapshot`/`pin`/`verify_pinned`，篡改或缺失 fail-closed。
+
 ## 5. RAG QA 插件详解
 
 ### 5.1 输入/输出契约
@@ -763,6 +791,9 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 | `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--summary-only`, `--allow-metric-errors`, `--output-dir` | 零推理重评分并写入新 run/Report |
 | `evalkit compare` | `run_ids...`, `--strict-lock`, `--script`, `--config`, `--aggregator`/`--aggregator-version`, `--output-dir` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation` |
 | `evalkit verify` | `run_id`, `--script`, `--config`, `--strict-lock`, `--allow-unresolved`, `--allow-metric-errors`, `--allow-missing-integrity`, `--resource-base-dir`, `--output-dir` | 始终执行严格校验（接受显式 `--strict-lock`）：Manifest/ArtifactRef/样本指纹/组件解析/文件完整性/锁定资源摘要；通常需 `--script`/插件定义，离线核验用 `--allow-unresolved`；缺失/不可读 `integrity.json` 默认返回非零，显式 `--allow-missing-integrity` 降级告警并输出 `integrity_checked: false` |
+| `evalkit lock` | `--benchmark`, `--output`, `--check`, `--write`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 从 registry 补齐缺失组件 digest、从基准目录计算缺失资源 digest，校验 BenchmarkSpec；`--check` 与现有文件不一致返回非零 `StaleBenchmarkLock`；默认仅输出预览，写文件需 `--output` 或 `--write` |
+| `evalkit validate` | `--benchmark`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 解析全部 refs/digests 与 resources，仅求值 dataset（`--config` 覆盖 runtime dataset config）报告样本数与内容摘要，不执行 target |
+| `evalkit components` | `list|describe [ID]`, `--kind`, `--version`, `--plugin`, `--script`, `--config` | 枚举/描述 registry 组件（含自动注册的内置 `target_predict`） |
 
 `--output-dir` 默认 `.evalkit/runs`。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
 
@@ -789,6 +820,10 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 | `Target prediction must be a mapping` | `predict` 返回非字典/映射；返回 prediction dict（可含 `usage`/`trace` 保留键） |
 | `Async targets are not supported` | 内置 `target_predict` 仅支持同步 predict；改用同步目标或自定义 test |
 | `Dataset factory must accept runtime config ...` | `@dataset` 工厂声明了非 `config` 的必需参数；改名为 `config` 或接受 `**kwargs` |
+| `StaleBenchmarkLock` | `evalkit lock --check` 发现 YAML 与当前生成结果不一致；重新运行 `evalkit lock --output ...` 或更新后提交 |
+| `Remote target returned HTTP ...` | `HttpTarget` 请求失败；按 `RemoteTargetError.category`（`client`/`server`/`network`/`timeout`/`protocol`/`preflight`）定位 |
+| `collect_components expects ...` | 传入的发现源不是 module/package/import 路径/可调用对象/可迭代组件集合 |
+| `Stored object not found` / `Stored object digest mismatch` | 内容寻址存储对象缺失或被篡改；从可信来源重新 `put_file`/`put_bytes` |
 | `Ambiguous evaluator/test component` | 同一 registry 中有多个同类组件；使用 `--evaluator` / `--evaluator-version` 或 `--test` 显式选择 |
 | `Cannot hash callable source` | `@dataset` / `@test` 等组件必须定义在真实 `.py` 文件中（`inspect.getsource` 无法从 REPL 或交互式 lambda 提取源码） |
 | `VersionLockError` | `strict_lock=True` 禁止隐式 `latest`；提供精确 SemVer 或使用带精确 `__evalkit_ref__` 的组件 |
@@ -815,7 +850,7 @@ python3 scripts/secrets-scan.py --range origin/master..HEAD
 - 本地复现 CI 的关键命令：`.venv/bin/python -m pytest -q evalkit/tests/`、`python3 scripts/check-docs-links.py --root . --check-ids AGENTS.md SPEC.md README.md docs`、`git diff --check`、`python3 scripts/secrets-scan.py --range origin/master..HEAD`、`python -m build --outdir evalkit/dist evalkit`。
 
 - 任务记录在 [docs/tasks/](tasks/)，验证证据在 [docs/evidence/](evidence/)。
-- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md)、[ADR-003](adr/ADR-003-fail-closed-hardening.md)、[ADR-006](adr/ADR-006-target-config-and-component-boundary.md) 与 [ADR-007](adr/ADR-007-runtime-config-resources-target-protocol.md)。
+- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md)、[ADR-003](adr/ADR-003-fail-closed-hardening.md)、[ADR-006](adr/ADR-006-target-config-and-component-boundary.md)、[ADR-007](adr/ADR-007-runtime-config-resources-target-protocol.md) 与 [ADR-008](adr/ADR-008-rich-aggregation-resources-governance.md)。
 - `evalkit/core/` 的纯净边界由 AST 契约门禁持续检查（禁止领域插件、Slurm 命令等业务依赖）。
 - 修改 core 契约、Manifest/Output schema 或插件输出契约前，请先阅读 [AGENTS.md](../AGENTS.md) 的锁定规则与 [SPEC.md](../SPEC.md)。
 
@@ -858,3 +893,11 @@ python3 scripts/secrets-scan.py --range origin/master..HEAD
 - `@dataset` 工厂此前始终零参调用；现在若签名含名为 `config` 的参数或 `**kwargs` 会收到运行时配置（未传时为 `None`），零参或仅含可选非 `config` 参数的数据集行为不变。
 - 新增标准 `Target` 协议与内置 `target_predict` test 组件；`SampleView`、`ResourceRef`、`resolve_resource`、`predict_with_target`、`target_predict`、`builtin_target_test_ref`、`register_builtin_target_test` 从 `evalkit` 与 `evalkit.core` 导出；`evalkit.core.runner` 继续 re-export seed 辅助。
 - 设计记录见 [ADR-007](adr/ADR-007-runtime-config-resources-target-protocol.md)。
+
+#### 1.1.0 → 1.2.0 新特性与兼容说明
+
+- `MetricSpec` 新增可选字段 `weight_key`/`empty_policy`/`zero_denominator_policy`；默认值保持既有行为，旧指标 metadata 可加载。`@aggregator` 仅在首个参数名为 `records` 时接收 `AggregatorRecord`，否则保持 `list[float]`。
+- `compare` 两 run 结果新增 `paired` 字段；单 run/多 run 为 `null`，既有 `mean`/`std`/`ci95_*` 字段不变。
+- `@metric`/`@evaluator`/`@aggregator` 声明 `resources=` 时组件 digest 改变（资源 ref 排序后并入 digest），新运行会把资源写入 `RunManifest.resources`；未声明资源的组件 digest 不变。
+- 新增公开 API：`AggregatorRecord`、`EmptyPolicy`、`ZeroDenominatorPolicy`、`ResourceResolver`、`collect_components`、`register_components`、`ContentAddressedStore`、`HttpTarget`、`RemoteTargetError`；CLI 新增 `lock`/`validate`/`components` 与 `--max-retries`/`--retry-backoff-s`。
+- 设计记录见 [ADR-008](adr/ADR-008-rich-aggregation-resources-governance.md)。

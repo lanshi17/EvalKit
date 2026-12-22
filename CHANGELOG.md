@@ -4,6 +4,48 @@ All notable changes to `evalkit-core` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-22
+
+Staged by TASK-020..025; publish by tagging `v1.2.0` through the release
+workflow.
+
+### Added
+
+- Rich custom aggregators: callbacks declaring a `records` parameter receive
+  `AggregatorRecord` items (score, status, details, sample metadata/input/
+  reference); `scores`-signature aggregators keep the legacy `list[float]`
+  interface, and report details record `aggregator_interface`.
+- `MetricSpec`/`@metric` optional `weight_key`, `empty_policy`
+  (`skipped|zero|one|error`), and `zero_denominator_policy`
+  (`auto|error|zero|one|skipped`); defaults preserve prior behavior.
+- Paired comparison for exactly two runs in `compare`: `paired` reports
+  `definition="candidate - baseline"`, matched `sample_ids`, `n`, `mean_diff`,
+  `std`, and t-based 95% CI.
+- Component resource metadata: `@metric`/`@evaluator`/`@aggregator` accept
+  `resources=`; resource refs join component digests and `RunManifest.resources`;
+  `ResourceResolver` provides digest-keyed caching and closure resolution.
+- Public component discovery: `collect_components` and `register_components`.
+- Runner retry/cancel hooks (`max_retries`, `retry_backoff_s`, `cancel()`) and
+  CLI `--max-retries`/`--retry-backoff-s`; optional `evalkit.remote.HttpTarget`
+  (preflight, idempotent request IDs, retries, failure classification) with
+  `RemoteTargetError`.
+- Governance CLI: `evalkit lock`, `evalkit validate`, and
+  `evalkit components list|describe`.
+- Optional content-addressed artifact store:
+  `evalkit.core.store.ContentAddressedStore` with `export`, `snapshot`, `pin`,
+  and `verify_pinned`.
+
+### Changed
+
+- `evalkit` and `evalkit.core` export `AggregatorRecord`, `EmptyPolicy`,
+  `ZeroDenominatorPolicy`, `ResourceResolver`, `collect_components`,
+  `register_components`, and `ContentAddressedStore`; `evalkit` additionally
+  exports `HttpTarget` and `RemoteTargetError`.
+- `MetricComparison`/`ComparisonResult` serialize an extra `paired` field
+  (`null` except for two-run comparisons).
+- Package version staged at `1.2.0` (PyPI publication not performed in
+  TASK-020..025).
+
 ## [1.1.0] - 2026-12-22
 
 Staged by TASK-017/018/019; publish by tagging `v1.1.0` through the release
@@ -161,6 +203,7 @@ Staged by TASK-016; publish by tagging `v1.0.9` through the release workflow.
   runners, experiment ledger, `rag_qa` and `ie` plugins, optional Slurm runtime
   adapter, and `evalkit` CLI (`run`, `re-eval`, `compare`, `verify`).
 
+[1.2.0]: https://github.com/lanshi17/EvalKit/compare/v1.1.0...HEAD
 [1.1.0]: https://github.com/lanshi17/EvalKit/compare/v1.0.9...HEAD
 [1.0.9]: https://github.com/lanshi17/EvalKit/compare/v1.0.8...HEAD
 [1.0.8]: https://github.com/lanshi17/EvalKit/releases/tag/v1.0.8

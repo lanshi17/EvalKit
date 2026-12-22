@@ -11,6 +11,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from evalkit.core import (
     ArtifactRef,
     COMPONENT_KINDS,
@@ -27,7 +29,10 @@ from evalkit.core import (
     resolve_target,
     run_benchmark,
 )
+from evalkit.core.factories import call_factory
 from evalkit.core.errors import EvalKitError
+from evalkit.core.resources import validate_resources
+from evalkit.core.runner import normalize_samples
 from evalkit.runtime_slurm import SlurmConfig, SlurmRunner
 
 DEFAULT_OUTPUT_DIR = ".evalkit/runs"
@@ -567,6 +572,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 judge_config=judge_config,
                 target_fingerprint=args.target_fingerprint,
                 timeout_s=getattr(args, "timeout_s", None),
+                max_retries=getattr(args, "max_retries", None),
+                retry_backoff_s=getattr(args, "retry_backoff_s", None),
                 aggregator=aggregator_value,
             )
         else:
@@ -621,6 +628,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 resource_base_dir=getattr(args, "resource_base_dir", None),
                 target_fingerprint=args.target_fingerprint,
                 timeout_s=getattr(args, "timeout_s", None),
+                max_retries=getattr(args, "max_retries", None),
+                retry_backoff_s=getattr(args, "retry_backoff_s", None),
                 aggregator=aggregator_value,
             )
     finally:
@@ -951,6 +960,371 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _json_safe(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _read_document(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise CliError(f"Benchmark file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    try:
+        payload = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+    except Exception as exc:  # noqa: BLE001 - parse errors are usage errors
+        raise CliError(f"Invalid benchmark document {path}: {exc}") from exc
+    if not isinstance(payload, Mapping):
+        raise CliError("Benchmark document must decode to a mapping")
+    return dict(payload)
+
+
+def _lock_ref(
+    raw: Any,
+    kind: str,
+    registry: ComponentRegistry,
+    *,
+    strict_lock: bool = True,
+) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise CliError(f"Benchmark {kind} reference must be a mapping")
+    artifact_id = raw.get("artifact_id")
+    if not isinstance(artifact_id, str) or not artifact_id:
+        raise CliError(f"Benchmark {kind} reference requires artifact_id")
+    version = raw.get("version")
+    if raw.get("digest"):
+        try:
+            ref = ArtifactRef.model_validate(dict(raw))
+        except Exception as exc:  # noqa: BLE001 - schema error
+            raise CliError(f"Invalid {kind} ArtifactRef: {exc}") from exc
+        registry.resolve_ref(ref, kind=kind, strict_lock=strict_lock)  # type: ignore[arg-type]
+        return ref.model_dump(mode="json")
+    record = _resolve_named_record(
+        registry,
+        artifact_id,
+        kind,
+        version if isinstance(version, str) else None,
+    )
+    return record.ref.model_dump(mode="json")
+
+
+def _lock_resources(
+    raw_resources: Any,
+    base_dir: str | Path | None,
+) -> list[dict[str, Any]]:
+    if raw_resources is None:
+        return []
+    if not isinstance(raw_resources, list):
+        raise CliError("Benchmark resources must be a list")
+    base = Path(base_dir) if base_dir is not None else Path.cwd()
+    locked: list[dict[str, Any]] = []
+    for item in raw_resources:
+        if not isinstance(item, Mapping):
+            raise CliError("Resource declaration must be a mapping")
+        payload = dict(item)
+        if not payload.get("digest"):
+            path_value = payload.get("path")
+            if not isinstance(path_value, str) or not path_value:
+                raise CliError("Resource declaration requires path to compute digest")
+            source = (base / path_value).resolve()
+            try:
+                source.relative_to(base.resolve())
+            except ValueError as exc:
+                raise CliError(f"Resource path escapes base directory: {path_value}") from exc
+            if not source.is_file():
+                raise CliError(f"Resource file not found: {path_value}")
+            from evalkit.core import sha256_file
+
+            payload["digest"] = sha256_file(source)
+        try:
+            from evalkit.core import ResourceRef
+
+            ref = ResourceRef.model_validate(payload)
+        except Exception as exc:  # noqa: BLE001 - schema error
+            raise CliError(f"Invalid resource declaration: {exc}") from exc
+        locked.append(ref.model_dump(mode="json"))
+    return locked
+
+
+def _prepare_locked_benchmark(
+    raw: Mapping[str, Any],
+    registry: ComponentRegistry,
+    *,
+    resource_base_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    locked = dict(raw)
+    locked["dataset"] = _lock_ref(raw.get("dataset"), "dataset", registry)
+    locked["test"] = _lock_ref(raw.get("test"), "test", registry)
+    if raw.get("target") is not None:
+        locked["target"] = _lock_ref(raw["target"], "target", registry)
+    if raw.get("aggregator") is not None:
+        locked["aggregator"] = _lock_ref(raw["aggregator"], "aggregator", registry)
+    if "evaluators" in raw:
+        raw_evaluators = raw.get("evaluators") or []
+        if not isinstance(raw_evaluators, list):
+            raise CliError("Benchmark evaluators must be a list")
+        locked["evaluators"] = [
+            _lock_ref(item, "evaluator", registry)
+            for item in raw_evaluators
+        ]
+    if raw.get("metrics") is not None:
+        raw_metrics = raw.get("metrics") or []
+        if not isinstance(raw_metrics, list):
+            raise CliError("Benchmark metrics must be a list")
+        locked["metrics"] = [
+            _lock_ref(item, "metric", registry)
+            for item in raw_metrics
+        ]
+    if "resources" in raw:
+        locked["resources"] = _lock_resources(
+            raw.get("resources"),
+            resource_base_dir,
+        )
+    try:
+        from evalkit.core import BenchmarkSpec
+
+        BenchmarkSpec.model_validate(dict(locked))
+    except Exception as exc:  # noqa: BLE001 - schema error
+        raise CliError(f"Invalid locked benchmark: {exc}") from exc
+    return locked
+
+
+def _cmd_lock(args: argparse.Namespace) -> int:
+    config = _parse_json_object(getattr(args, "config", None), "config")
+    registry, _namespace, _script_components = _build_registry(
+        script=getattr(args, "script", None),
+        config=config,
+    )
+    benchmark_path = Path(args.benchmark)
+    raw = _read_document(benchmark_path)
+    locked = _prepare_locked_benchmark(
+        raw,
+        registry,
+        resource_base_dir=getattr(args, "resource_base_dir", None),
+    )
+    rendered = yaml.safe_dump(locked, sort_keys=False, allow_unicode=True)
+    if getattr(args, "check", False):
+        existing = benchmark_path.read_text(encoding="utf-8")
+        if existing != rendered:
+            payload = {
+                "status": "error",
+                "command": "lock",
+                "benchmark": str(benchmark_path),
+                "stale": True,
+            }
+            _emit(payload)
+            _emit_error(
+                f"Locked benchmark {benchmark_path} differs from generated lock; "
+                "re-run `evalkit lock` to regenerate",
+                error_type="StaleBenchmarkLock",
+            )
+            return 1
+        _emit(
+            {
+                "status": "ok",
+                "command": "lock",
+                "benchmark": str(benchmark_path),
+                "stale": False,
+                "written": False,
+            }
+        )
+        return 0
+    output_path = Path(args.output) if getattr(args, "output", None) else benchmark_path
+    if not getattr(args, "output", None) and not getattr(args, "write", False):
+        _emit(
+            {
+                "status": "ok",
+                "command": "lock",
+                "benchmark": str(benchmark_path),
+                "locked": locked,
+                "would_write": str(output_path),
+                "written": False,
+            }
+        )
+        return 0
+    output_path.write_text(rendered, encoding="utf-8")
+    _emit(
+        {
+            "status": "ok",
+            "command": "lock",
+            "benchmark": str(benchmark_path),
+            "output": str(output_path),
+            "written": True,
+        }
+    )
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    config = _parse_json_object(getattr(args, "config", None), "config")
+    registry, _namespace, _script_components = _build_registry(
+        script=getattr(args, "script", None),
+        config=config,
+    )
+    spec = load_benchmark(args.benchmark)
+    active = registry
+    dataset_record = active.resolve_ref(spec.dataset, kind="dataset", strict_lock=True)
+    test_record = active.resolve_ref(spec.test, kind="test", strict_lock=True)
+    target_digest = None
+    if spec.target is not None:
+        target_record = active.resolve_ref(spec.target, kind="target", strict_lock=True)
+        target_digest = target_record.ref.digest
+    evaluator_records = [
+        active.resolve_ref(ref, kind="evaluator", strict_lock=True)
+        for ref in spec.evaluators
+    ]
+    metric_refs = list(spec.metrics)
+    for record in evaluator_records:
+        for ref in record.metadata.get("metrics") or ():
+            if ref not in metric_refs:
+                metric_refs.append(ref)
+    for ref in metric_refs:
+        active.resolve_ref(ref, kind="metric", strict_lock=True)
+    if spec.aggregator is not None:
+        active.resolve_ref(spec.aggregator, kind="aggregator", strict_lock=True)
+    effective_dataset_config = (
+        config if config is not None else spec.dataset_config
+    )
+    raw_samples = call_factory(
+        dataset_record.target,
+        effective_dataset_config,
+        label="Dataset",
+    )
+    samples = normalize_samples(raw_samples)
+    from evalkit.core import dataset_content_digest
+
+    content_digest = dataset_content_digest(samples)
+    resources = validate_resources(
+        [*spec.resources, *_declared_resource_metadata(evaluator_records)],
+        base_dir=getattr(args, "resource_base_dir", None),
+    )
+    _emit(
+        {
+            "status": "ok",
+            "command": "validate",
+            "benchmark_id": spec.benchmark_id,
+            "dataset": spec.dataset.model_dump(mode="json"),
+            "test": spec.test.model_dump(mode="json"),
+            "target": spec.target.model_dump(mode="json") if spec.target else None,
+            "target_digest": target_digest,
+            "evaluators": [ref.model_dump(mode="json") for ref in spec.evaluators],
+            "metrics": [ref.model_dump(mode="json") for ref in spec.metrics],
+            "sample_count": len(samples),
+            "dataset_content_digest": content_digest,
+            "resources": [ref.model_dump(mode="json") for ref in resources],
+        }
+    )
+    return 0
+
+
+def _declared_resource_metadata(records: Sequence[ComponentRecord]) -> list[Any]:
+    resources: list[Any] = []
+    for record in records:
+        metadata = record.metadata if isinstance(record.metadata, Mapping) else {}
+        resources.extend(metadata.get("resources") or ())
+    return resources
+
+
+def _cmd_components(args: argparse.Namespace) -> int:
+    config = _parse_json_object(getattr(args, "config", None), "config")
+    registry, _namespace, _script_components = _build_registry(
+        script=getattr(args, "script", None),
+        config=config,
+    )
+    plugin = getattr(args, "plugin", None)
+    kind = getattr(args, "kind", None)
+    version = getattr(args, "version", None)
+    action = getattr(args, "action", "list")
+    if action == "describe":
+        if not getattr(args, "artifact_id", None):
+            raise CliError("components describe requires an artifact_id")
+        try:
+            if kind is not None:
+                record = registry.resolve_ref(
+                    args.artifact_id,
+                    version,
+                    kind=kind,  # type: ignore[arg-type]
+                    strict_lock=version is not None,
+                )
+            else:
+                matches = [
+                    item
+                    for item in registry.components()
+                    if item.ref.artifact_id == args.artifact_id
+                    and (version is None or item.ref.version == version)
+                    and (plugin is None or _prefix_matches(item.ref.artifact_id, plugin))
+                ]
+                if not matches:
+                    raise CliError(
+                        f"Component not found: {args.artifact_id!r}"
+                    )
+                if len(matches) > 1:
+                    if version is None:
+                        raise CliError(
+                            f"Ambiguous component {args.artifact_id!r}; pass --version or --kind"
+                        )
+                    record = matches[0]
+                else:
+                    record = matches[0]
+        except EvalKitError as exc:
+            raise CliError(str(exc)) from exc
+        if kind is not None and record.kind != kind:
+            raise CliError(
+                f"Component {args.artifact_id!r} is a {record.kind}, not {kind}"
+            )
+        _emit(
+            {
+                "status": "ok",
+                "command": "components",
+                "action": "describe",
+                "component": {
+                    "kind": record.kind,
+                    "artifact_id": record.ref.artifact_id,
+                    "version": record.ref.version,
+                    "digest": record.ref.digest,
+                    "metadata": _json_safe(dict(record.metadata)),
+                },
+            }
+        )
+        return 0
+    records = list(registry.components())
+    if plugin is not None:
+        records = [
+            record
+            for record in records
+            if _prefix_matches(record.ref.artifact_id, plugin)
+        ]
+    if kind is not None:
+        records = [record for record in records if record.kind == kind]
+    if version is not None:
+        records = [record for record in records if record.ref.version == version]
+    records.sort(key=lambda item: (item.kind, item.ref.artifact_id, item.ref.version))
+    _emit(
+        {
+            "status": "ok",
+            "command": "components",
+            "action": "list",
+            "count": len(records),
+            "components": [
+                {
+                    "kind": record.kind,
+                    "artifact_id": record.ref.artifact_id,
+                    "version": record.ref.version,
+                    "digest": record.ref.digest,
+                }
+                for record in records
+            ],
+        }
+    )
+    return 0
+
+
 def _add_common_output(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--output-dir",
@@ -1001,6 +1375,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Per-sample execution timeout in seconds.",
+    )
+    run_parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=None,
+        help="Retry failed samples up to N additional attempts.",
+    )
+    run_parser.add_argument(
+        "--retry-backoff-s",
+        type=float,
+        default=None,
+        help="Base exponential backoff in seconds between sample retries.",
     )
     run_parser.add_argument("--strict-lock", action="store_true")
     run_parser.add_argument("--run-id", default=None)
@@ -1072,6 +1458,40 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--allow-missing-integrity", action="store_true")
     _add_common_output(verify_parser)
     verify_parser.set_defaults(handler=_cmd_verify)
+
+    validate_parser = subparsers.add_parser("validate")
+    validate_parser.add_argument("--benchmark", required=True)
+    validate_parser.add_argument("--script", default=None)
+    validate_parser.add_argument("--plugin", default=None)
+    validate_parser.add_argument("--config", default=None)
+    validate_parser.add_argument("--resource-base-dir", default=None)
+    validate_parser.set_defaults(handler=_cmd_validate)
+
+    lock_parser = subparsers.add_parser("lock")
+    lock_parser.add_argument("--benchmark", required=True)
+    lock_parser.add_argument("--output", default=None)
+    lock_parser.add_argument("--check", action="store_true")
+    lock_parser.add_argument("--write", action="store_true")
+    lock_parser.add_argument("--script", default=None)
+    lock_parser.add_argument("--plugin", default=None)
+    lock_parser.add_argument("--config", default=None)
+    lock_parser.add_argument("--resource-base-dir", default=None)
+    lock_parser.set_defaults(handler=_cmd_lock)
+
+    components_parser = subparsers.add_parser("components")
+    components_parser.add_argument(
+        "action",
+        nargs="?",
+        choices=("list", "describe"),
+        default="list",
+    )
+    components_parser.add_argument("artifact_id", nargs="?", default=None)
+    components_parser.add_argument("--kind", default=None)
+    components_parser.add_argument("--version", default=None)
+    components_parser.add_argument("--plugin", default=None)
+    components_parser.add_argument("--script", default=None)
+    components_parser.add_argument("--config", default=None)
+    components_parser.set_defaults(handler=_cmd_components)
     return parser
 
 

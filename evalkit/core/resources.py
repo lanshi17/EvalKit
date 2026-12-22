@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+from collections.abc import Callable
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,61 @@ from pydantic import ValidationError
 from .contracts import ResourceRef
 from .errors import ArtifactNotFoundError, DigestMismatchError, SchemaError
 from .hashing import sha256_file
+
+
+class ResourceResolver:
+    """Resolve locked resources and memoize derived values by resource digest."""
+
+    def __init__(self, *, base_dir: str | Path | None = None) -> None:
+        self.base_dir = base_dir
+        self._cache: dict[tuple[str, str, str, str], Any] = {}
+        self._paths: dict[tuple[str, str, str, str], Path] = {}
+
+    def resolve(self, resource: ResourceRef) -> Path:
+        key = (
+            resource.resource_id,
+            resource.version,
+            resource.path,
+            resource.digest,
+        )
+        cached = self._paths.get(key)
+        if cached is not None:
+            return cached
+        path = resolve_resource(resource, base_dir=self.base_dir)
+        self._paths[key] = path
+        return path
+
+    def read_bytes(self, resource: ResourceRef) -> bytes:
+        return self.resolve(resource).read_bytes()
+
+    def load(
+        self,
+        resource: ResourceRef,
+        loader: Callable[[Path], Any],
+    ) -> Any:
+        """Resolve, verify, and cache ``loader(path)`` once per resource digest."""
+        key = (
+            resource.resource_id,
+            resource.version,
+            resource.path,
+            resource.digest,
+        )
+        if key in self._cache:
+            return self._cache[key]
+        value = loader(self.resolve(resource))
+        self._cache[key] = value
+        return value
+
+    def closure(self, resources: Sequence[ResourceRef]) -> dict[str, Path]:
+        """Resolve a resource closure (dependency closure) by resource_id."""
+        return {
+            resource.resource_id: self.resolve(resource)
+            for resource in resources
+        }
+
+    def clear(self) -> None:
+        self._cache.clear()
+        self._paths.clear()
 
 
 def resolve_resource(
@@ -87,4 +143,4 @@ def validate_resources(
     return sorted(normalized, key=lambda ref: (ref.resource_id, ref.version))
 
 
-__all__ = ["resolve_resource", "validate_resources"]
+__all__ = ["ResourceResolver", "resolve_resource", "validate_resources"]

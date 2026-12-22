@@ -140,7 +140,16 @@ class ComponentRegistry:
                 raise ArtifactNotFoundError(f"Artifact not found: {lookup_id}@{lookup_version}")
 
         config = record.metadata.get("config") if isinstance(record.metadata, Mapping) else None
-        actual_digest = sha256_callable(record.target, config=config)
+        resources = (
+            record.metadata.get("resources")
+            if isinstance(record.metadata, Mapping)
+            else None
+        )
+        actual_digest = sha256_callable(
+            record.target,
+            config=config,
+            resources=resources,
+        )
         if not hmac.compare_digest(actual_digest, record.ref.digest):
             raise DigestMismatchError(
                 f"Stored digest for {record.ref.artifact_id}@{record.ref.version} does not "
@@ -265,7 +274,12 @@ def resolve_component(
                 f"Expected a {expected_kind} component, got {record.kind}"
             )
         config = record.metadata.get("config") if isinstance(record.metadata, Mapping) else None
-        actual = sha256_callable(record.target, config=config)
+        resources = (
+            record.metadata.get("resources")
+            if isinstance(record.metadata, Mapping)
+            else None
+        )
+        actual = sha256_callable(record.target, config=config, resources=resources)
         if actual != record.ref.digest:
             raise DigestMismatchError(
                 f"Stored digest for {record.ref.artifact_id}@{record.ref.version} "
@@ -296,7 +310,10 @@ def resolve_component(
             )
         metadata = getattr(component, "__evalkit_metadata__", None) or {}
         config = metadata.get("config") if isinstance(metadata, Mapping) else None
-        actual = sha256_callable(component, config=config)
+        resources = (
+            metadata.get("resources") if isinstance(metadata, Mapping) else None
+        )
+        actual = sha256_callable(component, config=config, resources=resources)
         if actual != ref.digest:
             raise DigestMismatchError(
                 f"Component digest for {ref.artifact_id}@{ref.version} does not match "

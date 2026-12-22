@@ -4,6 +4,7 @@ from .contracts import (
     Aggregation,
     ArtifactRef,
     Direction,
+    EmptyPolicy,
     EvaluationRecord,
     ExecutionRecord,
     MetricResult,
@@ -17,6 +18,7 @@ from .contracts import (
     Sample,
     SampleView,
     Status,
+    ZeroDenominatorPolicy,
     dataset_content_digest,
     sample_fingerprint,
 )
@@ -54,6 +56,7 @@ from .runner import (
     RunnerName,
 )
 from .resources import resolve_resource
+from .resources import ResourceResolver
 from .seeds import (
     call_with_seed,
     current_seed_context,
@@ -79,7 +82,9 @@ from .ledger import (
     eval_run,
     re_eval,
 )
-from .report import build_report
+from .report import AggregatorRecord, build_report
+from .discovery import collect_components, register_components
+from .store import ContentAddressedStore
 from .benchmark import (
     BenchmarkFormat,
     BenchmarkSpec,
@@ -89,6 +94,7 @@ from .benchmark import (
 
 __all__ = [
     "Aggregation",
+    "AggregatorRecord",
     "ArtifactNotFoundError",
     "ArtifactRef",
     "BenchmarkFormat",
@@ -101,6 +107,7 @@ __all__ = [
     "DIGEST_PREFIX",
     "DigestMismatchError",
     "Direction",
+    "EmptyPolicy",
     "ENTRYPOINT_GROUP",
     "EvalRunResult",
     "EvalKitError",
@@ -120,6 +127,7 @@ __all__ = [
     "RunManifest",
     "Report",
     "ResourceRef",
+    "ResourceResolver",
     "SCHEMA_VERSION",
     "Sample",
     "SampleView",
@@ -127,6 +135,7 @@ __all__ = [
     "Status",
     "Target",
     "VersionLockError",
+    "ZeroDenominatorPolicy",
     "aggregator",
     "build_report",
     "builtin_target_test_ref",
@@ -134,6 +143,7 @@ __all__ = [
     "call_with_seed",
     "canonical_json",
     "compare",
+    "collect_components",
     "current_seed_context",
     "dataset_content_digest",
     "dataset",
@@ -146,6 +156,7 @@ __all__ = [
     "predict_with_target",
     "re_eval",
     "register_builtin_target_test",
+    "register_components",
     "resolve_resource",
     "resolve_target",
     "resolve_ref",
@@ -161,4 +172,5 @@ __all__ = [
     "target_predict",
     "target_consumes_seed",
     "verify_digest",
+    "ContentAddressedStore",
 ]
