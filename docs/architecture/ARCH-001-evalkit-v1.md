@@ -23,10 +23,13 @@ evalkit/
 │   ├── contracts.py              # Pydantic v2 核心数据流与 Manifest 契约
 │   ├── benchmark.py              # YAML/JSON 声明式 Benchmark 加载、锁定校验与执行
 │   ├── decorators.py             # @dataset, @test, @evaluator, @metric, @aggregator
+│   ├── factories.py              # 组件工厂运行时配置调用协议（config/config=/**kwargs）
+│   ├── resources.py              # ResourceRef 解析、路径 containment 与 SHA-256 校验
+│   ├── seeds.py                  # seed 上下文与 seed 参数转发辅助
 │   ├── registry.py               # 统一注册表 + EntryPoints 插件自动发现 + 冲突检测 + resolve_component
 │   ├── hashing.py                # Canonical JSON + 源码/文件 SHA256（大文件分片）
 │   ├── runner.py                 # Runner 协议 + LocalRunner / MultiprocessingRunner
-│   ├── targets.py                # target 工厂构造（call_target_builder/resolve_target）与锁定 target 解析
+│   ├── targets.py                # target 工厂构造、Target 协议、predict_with_target、内置 target_predict 与 resolve_target
 │   ├── ledger.py                 # Manifest 持久化、ExecutionRecord 缓存、re_eval 重评分、统计对比
 │   ├── report.py                 # MetricResult → [Aggregator] → Report 聚合与持久化
 │   └── errors.py                 # SchemaError, DigestMismatchError, RegistryConflictError
@@ -168,6 +171,9 @@ class RunManifest(BaseModel):
 - 指标错误门禁：`error` 状态 `MetricResult` 或 `error` 状态 `MetricReport` 默认使 CLI `run`/`re-eval` 返回非零退出码、`verify` 拒绝；显式 `--allow-metric-errors` / `allow_metric_errors=True` 放行。
 - 组件配置摘要：`sha256_callable(func, config=...)` 将规范 JSON 配置并入组件 digest；装饰器支持 `config=`（`@aggregator` 的 options 视为 config），注册/解析/校验都按 metadata 中的 config 重算，避免同源码不同配置共享 digest。
 - 目标组件与指纹协议：`@target` 工厂注册为 `target` 组件，构造时接收可选运行时配置（CLI `--config` / `run_benchmark(target_config=...)`）；装饰器 `config=` 仅参与 metadata 与 component digest，不合并进运行时配置。工厂仅在签名含名为 `config` 的参数或 `**kwargs` 时接收运行时配置，其他位置参数不被填充，无法满足的必需参数抛 `SchemaError`。`call_target_builder`/`resolve_target` 位于 `evalkit.core.targets`；`resolve_component` 位于 `evalkit.core.registry`（`runner.py` 保留兼容 re-export）。`resolve_target` 返回 `(runtime target, ComponentRecord)`。声明式 Benchmark 可用锁定 `target: ArtifactRef`，使用组件时 `RunManifest.target` 记录该 ref；显式 `target_fingerprint` > `__evalkit_fingerprint__` / `fingerprint` > target ref digest > 可确定性对象摘要，不可确定性对象（如依赖 `repr` 内存地址）默认抛 `SchemaError`。legacy 脚本命名空间 `target`/`TARGET`/`build_target`/`make_target` 继续可用但 manifest target 为 `null`。CLI 解析优先级（Benchmark 锁定 target > 显式 `--target` > 非 plugin legacy > `@target` 组件 > legacy 回退；`--target-version` 跳过 legacy）由表驱动契约测试固定。
+- 运行时配置：`@dataset` 与 `@target` 工厂共用 `evalkit.core.factories.call_factory` 协议（名为 `config` 的参数或 `**kwargs`；无法满足的必需参数抛 `SchemaError`）。`BenchmarkSpec`/`RunManifest` 可选 `dataset_config`/`target_config`（默认 `null`，`schema_version` 保持 `1.0.0`）；`eval_run`/`run_benchmark` 参数优先于 Benchmark 声明；配置写入 manifest 并进入 manifest identity，`re_eval` 保留。
+- 外部资源：`ResourceRef`（`resource_id`、`version`、相对 POSIX `path`、`sha256` `digest`）声明于 `BenchmarkSpec.resources`/`RunManifest.resources`（默认 `[]`）；`evalkit.core.resources.resolve_resource` 强制路径 containment、常规文件与摘要校验（缺失 `ArtifactNotFoundError`、摘要不符 `DigestMismatchError`、越界/非法 `SchemaError`）；运行前解析并在 strict `verify` 重校验（`allow_unresolved` 仅跳过缺失）；默认相对 cwd 或 `resource_base_dir`/CLI `--resource-base-dir`。
+- 标准 Target 协议：`Target` 协议定义 `predict(sample: SampleView) -> Mapping[str, Any]`，`SampleView` 提供属性+映射访问；`predict_with_target` 优先 `predict` 再回退可调用 target，仅转发目标声明接受的 `seed`/`sample_seed`，非映射/异步预测抛 `SchemaError` 并保留 `usage`/`trace` 键；内置 test 组件 `target_predict@1.0.0`（`builtin_target_test_ref`/`register_builtin_target_test`，CLI registry 自动注册）读取 `current_seed_context()` 并委派 `predict_with_target`；seed 辅助位于 `evalkit.core.seeds`（`runner.py` 兼容 re-export），`target_consumes_seed` 同时检查 `predict`。
 - Seed 贯通：`RunManifest.seed` 在 LocalRunner/MultiprocessingRunner 执行时显式传入，并以 `(seed, sample_id)` 确定性派生 per-sample seed；签名含 `seed`/`sample_seed` 的 test 收到注入值，执行上下文暴露 `current_seed_context()`，内置 RAG/IE adapter 将 seed 透传给声明参数的 target；旧 `_dispatch`/test 签名保持兼容；运行摘要/CLI 以 `seed_consumed` 标记是否声明消费 seed（未消费为 `false`）。
 - `env_digest` 边界：`RunManifest.env_digest` 仅覆盖运行时环境（Python/平台/machine）；依赖版本、git commit、PDF/解析器/Prompt/schema/HPO 等资产摘要必须写入显式 metadata/字段，不能依赖 `env_digest`。
 

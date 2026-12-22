@@ -12,18 +12,32 @@ import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from .contracts import ArtifactRef, ExecutionRecord, Sample, Status, sample_fingerprint
+from .contracts import (
+    ArtifactRef,
+    ExecutionRecord,
+    Sample,
+    SampleView,
+    Status,
+    sample_fingerprint,
+)
 from .errors import SchemaError
 from .hashing import canonical_json, sha256_obj
 from .registry import (
     ComponentRecord,
     ComponentRegistry,
     resolve_component,
+)
+from .seeds import (
+    call_with_seed,
+    current_seed_context,
+    derive_sample_seed,
+    seed_context,
+    target_consumes_seed,
+    test_consumes_seed,
 )
 
 if TYPE_CHECKING:
@@ -32,47 +46,6 @@ if TYPE_CHECKING:
 RunnerName = Literal["local", "mp"]
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_SEED_CONTEXT: ContextVar[dict[str, int] | None] = ContextVar(
-    "evalkit_seed_context",
-    default=None,
-)
-
-
-class _SampleView(Mapping[str, Any]):
-    """Read-only sample view supporting both attribute and mapping access."""
-
-    def __init__(self, sample: Sample) -> None:
-        self._sample = sample
-
-    @property
-    def sample_id(self) -> str:
-        return self._sample.sample_id
-
-    @property
-    def input(self) -> dict[str, Any]:
-        return self._sample.input
-
-    @property
-    def reference(self) -> dict[str, Any] | None:
-        return self._sample.reference
-
-    @property
-    def metadata(self) -> dict[str, Any]:
-        return self._sample.metadata
-
-    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return self._sample.model_dump(*args, **kwargs)
-
-    def __getitem__(self, key: str) -> Any:
-        if key in ("sample_id", "input", "reference", "metadata"):
-            return getattr(self, key)
-        raise KeyError(key)
-
-    def __iter__(self):
-        return iter(("sample_id", "input", "reference", "metadata"))
-
-    def __len__(self) -> int:
-        return 4
 
 
 def normalize_samples(
@@ -103,90 +76,9 @@ def normalize_samples(
     return samples
 
 
-def derive_sample_seed(seed: int, sample_id: str) -> int:
-    """Derive a deterministic 32-bit per-sample seed from a run seed."""
-    if isinstance(seed, bool) or not isinstance(seed, int):
-        raise SchemaError("seed must be an integer")
-    digest = sha256_obj({"seed": seed, "sample_id": sample_id})
-    return int(digest.split(":", 1)[1][:8], 16)
-
-
-def _seed_parameter_support(func: Callable[..., Any]) -> tuple[bool, bool]:
-    try:
-        parameters = inspect.signature(func).parameters
-    except (TypeError, ValueError):
-        return False, False
-    return ("seed" in parameters, "sample_seed" in parameters)
-
-
-def current_seed_context() -> dict[str, int] | None:
-    """Return the active ``{"seed", "sample_seed"}`` context for this execution."""
-    value = _SEED_CONTEXT.get()
-    return dict(value) if value is not None else None
-
-
-def test_consumes_seed(test_fn: Callable[..., Any]) -> bool:
-    """Return whether a callable explicitly declares a ``seed`` or ``sample_seed`` parameter."""
-    wants_seed, wants_sample_seed = _seed_parameter_support(test_fn)
-    return wants_seed or wants_sample_seed
-
-
-def target_consumes_seed(target: Any) -> bool:
-    """Return whether a target declares seed context via parameters or explicit protocol."""
-    if getattr(target, "__evalkit_seed_consumed__", False):
-        return True
-    if callable(target) and test_consumes_seed(target):
-        return True
-    for attribute in ("run", "query", "extract"):
-        method = getattr(target, attribute, None)
-        if callable(method) and test_consumes_seed(method):
-            return True
-    return False
-
-
-def call_with_seed(
-    func: Callable[..., Any],
-    *args: Any,
-    seed: int | None = None,
-    sample_seed: int | None = None,
-) -> Any:
-    """Call ``func`` with explicit seed arguments when its signature declares them."""
-    if seed is None:
-        return func(*args)
-    try:
-        parameters = list(inspect.signature(func).parameters.values())
-    except (TypeError, ValueError):
-        return func(*args)
-    kwargs: dict[str, Any] = {}
-    positional = list(args)
-    positional_only = [
-        parameter
-        for parameter in parameters
-        if parameter.kind == inspect.Parameter.POSITIONAL_ONLY
-    ]
-    if positional_only:
-        remaining = positional_only[len(positional):]
-        if remaining and not all(
-            parameter.name in ("seed", "sample_seed") for parameter in remaining
-        ):
-            return func(*args)
-        for parameter in remaining:
-            positional.append(seed if parameter.name == "seed" else sample_seed)
-    for parameter in parameters:
-        if parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
-            continue
-        if parameter.name == "seed":
-            kwargs["seed"] = seed
-        elif parameter.name == "sample_seed":
-            kwargs["sample_seed"] = sample_seed
-    if not kwargs and len(positional) == len(args):
-        return func(*args)
-    return func(*positional, **kwargs)
-
-
 def _invoke_test(
     test_fn: Callable[..., Any],
-    sample_view: _SampleView,
+    sample_view: SampleView,
     target: Any,
     *,
     seed: int | None,
@@ -271,21 +163,14 @@ def _execute_test(
         sample_seed = (
             derive_sample_seed(seed, sample.sample_id) if seed is not None else None
         )
-        context_handle = _SEED_CONTEXT.set(
-            {"seed": seed, "sample_seed": sample_seed}
-            if seed is not None and sample_seed is not None
-            else None
-        )
-        try:
+        with seed_context(seed, sample_seed):
             result = _invoke_test(
                 test_fn,
-                _SampleView(sample),
+                SampleView(sample),
                 target,
                 seed=seed,
                 sample_seed=sample_seed,
             )
-        finally:
-            _SEED_CONTEXT.reset(context_handle)
         latency_ms = (time.perf_counter() - started) * 1000.0
         if inspect.isawaitable(result):
             raise SchemaError("Async tests are not supported by the local runners")

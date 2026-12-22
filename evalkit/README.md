@@ -20,6 +20,8 @@ pip install "evalkit-core[slurm]"
 
 - **Core kernel**: Pydantic v2 contracts, canonical hashing, decorators, `ComponentRegistry`, `LocalRunner` / `MultiprocessingRunner`, `ExperimentLedger`.
 - **Locked target adapters**: `@target` factories registered as `target` components; decorator `config=` locks component identity (digest) while runtime config comes from `--config`/`run_benchmark(target_config=...)`; declarative Benchmarks can lock `target` refs and CLI resolves plugin targets without a local wrapper script.
+- **Runtime configs and locked resources**: `@dataset`/`@target` factories accept runtime config (`dataset_config`/`target_config` in Benchmarks and manifests); external assets are declared as `ResourceRef` path/version/SHA-256 locks resolved fail-closed by core.
+- **Standard target protocol**: `Target.predict(sample)` plus the built-in `target_predict` test component and `predict_with_target` helper unify sample access, seed forwarding, usage/trace handling, and target fingerprints.
 - **Official V1 plugins**: `rag_qa` (`retrieval_only`, `generation_only`, `e2e`) and `ie` (NER, relations, attributes, nested JSON with explicit alias maps).
 - **Optional Slurm extension**: deterministic job scripts, Job Array recovery, dry-run manifest parity.
 - **CLI**: `evalkit run`, `re-eval`, `compare`, and fail-closed `verify`.

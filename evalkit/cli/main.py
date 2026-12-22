@@ -23,6 +23,7 @@ from evalkit.core import (
     eval_run,
     load_benchmark,
     re_eval,
+    register_builtin_target_test,
     resolve_target,
     run_benchmark,
 )
@@ -105,6 +106,7 @@ def _build_registry(
 ) -> tuple[ComponentRegistry, dict[str, Any], set[tuple[str, str, str]]]:
     registry = ComponentRegistry()
     registry.discover_entry_points()
+    register_builtin_target_test(registry)
     namespace: dict[str, Any] = {}
     script_components: set[tuple[str, str, str]] = set()
     if script is None:
@@ -555,6 +557,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 target=target,
                 target_ref=target_ref,
                 target_config=config,
+                dataset_config=config,
+                resource_base_dir=getattr(args, "resource_base_dir", None),
                 seeds=effective_seeds,
                 runner=runner,
                 ledger=ledger,
@@ -612,6 +616,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 strict_lock=args.strict_lock,
                 run_id=args.run_id,
                 judge_config=judge_config,
+                dataset_config=config,
+                target_config=config,
+                resource_base_dir=getattr(args, "resource_base_dir", None),
                 target_fingerprint=args.target_fingerprint,
                 timeout_s=getattr(args, "timeout_s", None),
                 aggregator=aggregator_value,
@@ -903,6 +910,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         allow_unresolved=bool(getattr(args, "allow_unresolved", False)),
         allow_metric_errors=bool(getattr(args, "allow_metric_errors", False)),
         allow_missing_integrity=bool(getattr(args, "allow_missing_integrity", False)),
+        resource_base_dir=getattr(args, "resource_base_dir", None),
     )
     integrity_checked = ledger.integrity_checked(args.run_id)
     warnings: list[dict[str, str]] = []
@@ -1010,6 +1018,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--judge-config", default=None)
     run_parser.add_argument("--target-fingerprint", default=None)
     run_parser.add_argument("--config", default=None)
+    run_parser.add_argument("--resource-base-dir", default=None)
     run_parser.add_argument("--summary-only", action="store_true")
     run_parser.add_argument("--allow-metric-errors", action="store_true")
     _add_common_output(run_parser)
@@ -1056,6 +1065,7 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("run_id")
     verify_parser.add_argument("--script", default=None)
     verify_parser.add_argument("--config", default=None)
+    verify_parser.add_argument("--resource-base-dir", default=None)
     verify_parser.add_argument("--strict-lock", action="store_true")
     verify_parser.add_argument("--allow-unresolved", action="store_true")
     verify_parser.add_argument("--allow-metric-errors", action="store_true")

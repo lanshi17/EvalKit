@@ -26,6 +26,7 @@ from .contracts import (
     MetricSpec,
     MetricResult,
     Report,
+    ResourceRef,
     RunManifest,
     Sample,
     dataset_content_digest,
@@ -39,6 +40,8 @@ from .errors import (
     SchemaError,
 )
 from .hashing import canonical_json, sha256_bytes, sha256_callable, sha256_file, sha256_obj
+from .factories import call_factory, normalize_runtime_config
+from .resources import resolve_resource, validate_resources
 from .registry import (
     ComponentRecord,
     ComponentRegistry,
@@ -59,9 +62,8 @@ from .runner import (
     _safe_name,
     _write_trace_jsonl,
     normalize_samples,
-    test_consumes_seed,
-    target_consumes_seed,
 )
+from .seeds import target_consumes_seed, test_consumes_seed
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _RUN_FILES = (
@@ -1024,6 +1026,7 @@ class ExperimentLedger:
         allow_unresolved: bool = False,
         allow_metric_errors: bool = False,
         allow_missing_integrity: bool = False,
+        resource_base_dir: str | Path | None = None,
     ) -> tuple[
         RunManifest,
         list[ExecutionRecord],
@@ -1165,6 +1168,12 @@ class ExperimentLedger:
                 report=report,
                 allow_unresolved=allow_unresolved,
             )
+            for resource in manifest.resources:
+                try:
+                    resolve_resource(resource, base_dir=resource_base_dir)
+                except ArtifactNotFoundError:
+                    if not allow_unresolved:
+                        raise
         if not allow_metric_errors:
             error_results = [
                 result for result in metric_results if result.status == "error"
@@ -1690,6 +1699,9 @@ def _run_one_seed(
     registry: ComponentRegistry | None,
     aggregator: Any,
     aggregators: Any,
+    dataset_config: dict[str, Any] | None,
+    target_config: dict[str, Any] | None,
+    resources: Sequence[ResourceRef],
 ) -> EvalRunResult:
     manifest = RunManifest(
         run_id=run_id,
@@ -1711,6 +1723,9 @@ def _run_one_seed(
         runtime_config_digest=_runtime_config_digest(runner, timeout_s),
         env_digest=_environment_digest(),
         judge_config=judge_config,
+        dataset_config=dataset_config,
+        target_config=target_config,
+        resources=list(resources),
     )
     manifest = ledger.save_manifest(manifest)
     run_kwargs: dict[str, Any] = {}
@@ -1804,6 +1819,10 @@ def eval_run(
     concurrency: int | None = None,
     trace_dir: str | Path | None = None,
     judge_config: dict[str, Any] | None = None,
+    dataset_config: Mapping[str, Any] | None = None,
+    target_config: Mapping[str, Any] | None = None,
+    resources: Sequence[ResourceRef | Mapping[str, Any]] | None = None,
+    resource_base_dir: str | Path | None = None,
     target_fingerprint: str | None = None,
     target_ref: ArtifactRef | None = None,
     aggregator: Any = None,
@@ -1826,6 +1845,18 @@ def eval_run(
     active_ledger = ledger if ledger is not None else ExperimentLedger()
     if run_id is not None:
         active_ledger._validate_run_id(run_id)
+    normalized_dataset_config = normalize_runtime_config(
+        dataset_config,
+        label="dataset_config",
+    )
+    normalized_target_config = normalize_runtime_config(
+        target_config,
+        label="target_config",
+    )
+    resolved_resources = validate_resources(
+        resources,
+        base_dir=resource_base_dir,
+    )
 
     dataset_record = resolve_component(
         dataset,
@@ -1833,7 +1864,11 @@ def eval_run(
         registry=registry,
         strict_lock=strict_lock,
     )
-    raw_samples = dataset_record.target()
+    raw_samples = call_factory(
+        dataset_record.target,
+        normalized_dataset_config,
+        label="Dataset",
+    )
     samples = normalize_samples(raw_samples)
     content_digest = dataset_content_digest(samples)
     test_record = resolve_component(
@@ -1908,6 +1943,9 @@ def eval_run(
             registry=registry,
             aggregator=aggregator,
             aggregators=aggregators,
+            dataset_config=normalized_dataset_config,
+            target_config=normalized_target_config,
+            resources=resolved_resources,
         )
         results.append(result)
     if len(results) == 1:
