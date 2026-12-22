@@ -91,6 +91,16 @@ from .benchmark import (
     load_benchmark,
     run_benchmark,
 )
+from .project import (
+    PROJECT_SCHEMA_VERSION,
+    DataSection,
+    ProjectConfig,
+    ProjectManifest,
+    RuntimeSection,
+    ScoringSection,
+    TargetSection,
+    load_project,
+)
 
 __all__ = [
     "Aggregation",
@@ -152,7 +162,15 @@ __all__ = [
     "eval_run",
     "evaluator",
     "load_benchmark",
+    "load_project",
     "metric",
+    "PROJECT_SCHEMA_VERSION",
+    "DataSection",
+    "ProjectConfig",
+    "ProjectManifest",
+    "RuntimeSection",
+    "ScoringSection",
+    "TargetSection",
     "predict_with_target",
     "re_eval",
     "register_builtin_target_test",

@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from evalkit.cli.init_templates import project_template
 from evalkit.core import (
     ArtifactRef,
     COMPONENT_KINDS,
@@ -21,9 +22,11 @@ from evalkit.core import (
     ExperimentLedger,
     LocalRunner,
     MultiprocessingRunner,
+    ProjectConfig,
     call_target_builder,
     eval_run,
     load_benchmark,
+    load_project,
     re_eval,
     register_builtin_target_test,
     resolve_target,
@@ -81,9 +84,16 @@ def _explicit_seeds(args: argparse.Namespace) -> list[int] | None:
     return seeds
 
 
-def _parse_int_list(args: argparse.Namespace) -> list[int]:
+def _effective_seeds(
+    args: argparse.Namespace,
+    project: ProjectConfig | None = None,
+) -> list[int]:
     explicit = _explicit_seeds(args)
-    return explicit if explicit is not None else [42]
+    if explicit is not None:
+        return explicit
+    if project is not None:
+        return list(project.runtime.seeds)
+    return [42]
 
 
 def _parse_json_object(raw: str | None, label: str) -> dict[str, Any] | None:
@@ -467,8 +477,9 @@ def _slurm_config_from_args(args: argparse.Namespace) -> SlurmConfig:
 def _build_runner(
     args: argparse.Namespace,
 ) -> tuple[Any, dict[str, Any] | None]:
-    mode_value = getattr(args, "mode", "e2e")
-    runtime = getattr(args, "runtime", "local")
+    mode_value = getattr(args, "mode", None) or "e2e"
+    runtime = getattr(args, "runtime", None) or "local"
+    concurrency = getattr(args, "concurrency", None) or 1
     if mode_value in ("local", "mp", "slurm"):
         runtime = mode_value
     if getattr(args, "slurm", False):
@@ -490,13 +501,13 @@ def _build_runner(
     if runtime == "mp":
         return (
             MultiprocessingRunner(
-                concurrency=args.concurrency,
+                concurrency=concurrency,
             ),
             None,
         )
     return (
         LocalRunner(
-            concurrency=args.concurrency,
+            concurrency=concurrency,
         ),
         None,
     )
@@ -506,12 +517,143 @@ def _domain_mode(mode_value: str) -> str | None:
     return None if mode_value in ("local", "mp", "slurm") else mode_value
 
 
+def _project_from_args(args: argparse.Namespace) -> ProjectConfig | None:
+    raw = getattr(args, "project", None)
+    if raw is None:
+        return None
+    if getattr(args, "benchmark", None) is not None:
+        raise CliError("--project cannot be combined with --benchmark")
+    return load_project(raw)
+
+
+def _project_path(project: ProjectConfig, value: str) -> str:
+    path = Path(value)
+    if not path.is_absolute():
+        path = project.root / path
+    return str(path.resolve())
+
+
+def _apply_project_defaults(
+    args: argparse.Namespace,
+    project: ProjectConfig | None,
+) -> None:
+    if project is None:
+        if getattr(args, "mode", None) is None:
+            args.mode = "e2e"
+        if getattr(args, "runtime", None) is None:
+            args.runtime = "local"
+        if getattr(args, "concurrency", None) is None:
+            args.concurrency = 1
+        if getattr(args, "output_dir", None) is None:
+            args.output_dir = DEFAULT_OUTPUT_DIR
+        if getattr(args, "benchmark_id", None) is None:
+            args.benchmark_id = "cli"
+        return
+    if args.script is None and project.script:
+        args.script = _project_path(project, project.script)
+    if args.plugin is None and project.plugin:
+        args.plugin = project.plugin
+    if args.mode is None:
+        args.mode = project.mode
+    if args.runtime is None:
+        args.runtime = project.runtime.runtime
+    if args.concurrency is None:
+        args.concurrency = project.runtime.concurrency
+    if args.timeout_s is None:
+        args.timeout_s = project.runtime.timeout_s
+    if args.max_retries is None:
+        args.max_retries = project.runtime.max_retries
+    if args.retry_backoff_s is None:
+        args.retry_backoff_s = project.runtime.retry_backoff_s
+    if args.output_dir is None:
+        args.output_dir = _project_path(project, project.runtime.output_dir)
+    if args.benchmark_id is None:
+        args.benchmark_id = project.benchmark_id
+    if args.dataset is None:
+        args.dataset = project.data.dataset
+    if args.dataset_version is None:
+        args.dataset_version = project.data.version
+    if args.target is None:
+        args.target = project.target.target
+    if args.target_version is None:
+        args.target_version = project.target.version
+    if args.test is None:
+        args.test = project.test
+    if args.test_version is None:
+        args.test_version = project.test_version
+    if args.evaluator is None:
+        args.evaluator = project.scoring.evaluator
+    if args.evaluator_version is None:
+        args.evaluator_version = project.scoring.evaluator_version
+    if args.aggregator is None:
+        args.aggregator = project.scoring.aggregator
+    if args.aggregator_version is None:
+        args.aggregator_version = project.scoring.aggregator_version
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    root = Path(getattr(args, "path", "."))
+    if root.exists() and not root.is_dir():
+        raise CliError(f"Init path is not a directory: {root}")
+    name = getattr(args, "name", None) or root.resolve().name or "evalkit-project"
+    force = bool(getattr(args, "force", False))
+    files = project_template(name)
+    blocked = sorted(
+        item.path
+        for item in files
+        if (root / item.path).exists() and not (root / item.path).is_file()
+    )
+    if blocked:
+        raise CliError(
+            "Init target exists but is not a file: " + ", ".join(blocked)
+        )
+    conflicts = sorted(
+        item.path for item in files if (root / item.path).exists()
+    )
+    if conflicts and not force:
+        raise CliError(
+            "Refusing to overwrite existing files (pass --force): "
+            + ", ".join(conflicts)
+        )
+    written: list[str] = []
+    for item in files:
+        destination = root / item.path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(item.content, encoding="utf-8")
+        written.append(item.path)
+    _emit(
+        {
+            "status": "ok",
+            "command": "init",
+            "path": str(root.resolve()),
+            "name": name,
+            "files": written,
+        }
+    )
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
+    project = _project_from_args(args)
+    _apply_project_defaults(args, project)
     output_dir = Path(args.output_dir)
     ledger = ExperimentLedger(output_dir)
     domain_mode = _domain_mode(args.mode)
     previous_mode = os.environ.get("EVALKIT_CLI_MODE")
     config = _parse_json_object(getattr(args, "config", None), "config")
+    dataset_config = (
+        config
+        if config is not None
+        else (project.data.config if project is not None else None)
+    )
+    target_config = (
+        config
+        if config is not None
+        else (project.target.config if project is not None else None)
+    )
+    target_fingerprint = args.target_fingerprint or (
+        project.target.fingerprint if project is not None else None
+    )
     previous_config = os.environ.get("EVALKIT_CLI_CONFIG")
     if domain_mode is not None:
         os.environ["EVALKIT_CLI_MODE"] = domain_mode
@@ -529,6 +671,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         runner, slurm_info = _build_runner(args)
         judge_config = _parse_json_object(args.judge_config, "judge-config")
+        if judge_config is None and project is not None:
+            judge_config = project.scoring.judge_config
         aggregator_record = _select_aggregator(args, registry)
         aggregator_value = (
             aggregator_record.ref if aggregator_record is not None else None
@@ -570,14 +714,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 registry=registry,
                 run_id=args.run_id,
                 judge_config=judge_config,
-                target_fingerprint=args.target_fingerprint,
+                target_fingerprint=target_fingerprint,
                 timeout_s=getattr(args, "timeout_s", None),
                 max_retries=getattr(args, "max_retries", None),
                 retry_backoff_s=getattr(args, "retry_backoff_s", None),
                 aggregator=aggregator_value,
             )
         else:
-            seeds = _parse_int_list(args)
+            seeds = _effective_seeds(args, project)
             dataset_record = _select_record(
                 registry,
                 "dataset",
@@ -602,12 +746,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 mode=domain_mode,
                 script_components=script_components,
             )
+            if project is not None and project.scoring.metrics:
+                if not _declares_metrics(
+                    evaluator_record,
+                    project.scoring.metrics,
+                    None,
+                ):
+                    raise CliError(
+                        f"Evaluator {evaluator_record.ref.artifact_id!r} does not "
+                        "declare the metrics listed in configs/scoring.yaml"
+                    )
             target, target_ref = _resolve_cli_target(
                 args,
                 registry,
                 namespace,
                 script_components,
-                config,
+                target_config,
             )
             result = eval_run(
                 dataset=dataset_record.ref,
@@ -623,10 +777,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 strict_lock=args.strict_lock,
                 run_id=args.run_id,
                 judge_config=judge_config,
-                dataset_config=config,
-                target_config=config,
+                dataset_config=dataset_config,
+                target_config=target_config,
+                resources=(
+                    project.data.resources
+                    if project is not None
+                    else None
+                ),
                 resource_base_dir=getattr(args, "resource_base_dir", None),
-                target_fingerprint=args.target_fingerprint,
+                target_fingerprint=target_fingerprint,
                 timeout_s=getattr(args, "timeout_s", None),
                 max_retries=getattr(args, "max_retries", None),
                 retry_backoff_s=getattr(args, "retry_backoff_s", None),
@@ -1325,10 +1484,14 @@ def _cmd_components(args: argparse.Namespace) -> int:
     return 0
 
 
-def _add_common_output(parser: argparse.ArgumentParser) -> None:
+def _add_common_output(
+    parser: argparse.ArgumentParser,
+    *,
+    default: str | None = DEFAULT_OUTPUT_DIR,
+) -> None:
     parser.add_argument(
         "--output-dir",
-        default=DEFAULT_OUTPUT_DIR,
+        default=default,
         help="Directory containing per-run experiment folders.",
     )
 
@@ -1352,15 +1515,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evalkit")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    init_parser = subparsers.add_parser("init")
+    init_parser.add_argument("path", nargs="?", default=".")
+    init_parser.add_argument("--name", default=None)
+    init_parser.add_argument("--force", action="store_true")
+    init_parser.set_defaults(handler=_cmd_init)
+
     run_parser = subparsers.add_parser("run")
     run_parser.add_argument("--plugin", default=None)
     run_parser.add_argument("--script", default=None)
     run_parser.add_argument("--benchmark", default=None)
-    run_parser.add_argument("--mode", default="e2e")
+    run_parser.add_argument("--project", default=None)
+    run_parser.add_argument("--mode", default=None)
     run_parser.add_argument(
         "--runtime",
         choices=("local", "mp"),
-        default="local",
+        default=None,
     )
     run_parser.add_argument("--seed", type=int, default=None)
     run_parser.add_argument(
@@ -1369,7 +1539,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="extend",
         default=None,
     )
-    run_parser.add_argument("--concurrency", type=int, default=1)
+    run_parser.add_argument("--concurrency", type=int, default=None)
     run_parser.add_argument(
         "--timeout-s",
         type=float,
@@ -1390,7 +1560,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--strict-lock", action="store_true")
     run_parser.add_argument("--run-id", default=None)
-    run_parser.add_argument("--benchmark-id", default="cli")
+    run_parser.add_argument("--benchmark-id", default=None)
     run_parser.add_argument("--dataset", default=None)
     run_parser.add_argument("--dataset-version", default=None)
     run_parser.add_argument("--target", default=None)
@@ -1407,7 +1577,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--resource-base-dir", default=None)
     run_parser.add_argument("--summary-only", action="store_true")
     run_parser.add_argument("--allow-metric-errors", action="store_true")
-    _add_common_output(run_parser)
+    _add_common_output(run_parser, default=None)
     _add_slurm_options(run_parser)
     run_parser.set_defaults(handler=_cmd_run)
 

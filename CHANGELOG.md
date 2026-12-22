@@ -4,6 +4,22 @@ All notable changes to `evalkit-core` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-22
+
+### Added
+
+- `evalkit init [path]` scaffolds a runnable project with decoupled
+  `configs/data.yaml`, `configs/target.yaml`, `configs/runtime.yaml`, and
+  `configs/scoring.yaml` documents, an example plugin, sample data, and a
+  project README; existing files are protected unless `--force` is passed.
+- `evalkit run --project evalkit.yaml` merges the decoupled project sections:
+  data/target runtime configs stay separate, runtime settings supply defaults
+  for runner, concurrency, timeout, retries, seeds, and output directory, and
+  explicit CLI flags override project values.
+- `evalkit.core.project` public models and loader: `ProjectConfig`,
+  `ProjectManifest`, `DataSection`, `TargetSection`, `RuntimeSection`,
+  `ScoringSection`, `PROJECT_SCHEMA_VERSION`, and `load_project`.
+
 ## [1.2.0] - 2026-12-22
 
 Staged by TASK-020..025; publish by tagging `v1.2.0` through the release
