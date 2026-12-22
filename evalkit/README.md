@@ -19,6 +19,7 @@ pip install "evalkit-core[slurm]"
 ## Features
 
 - **Core kernel**: Pydantic v2 contracts, canonical hashing, decorators, `ComponentRegistry`, `LocalRunner` / `MultiprocessingRunner`, `ExperimentLedger`.
+- **Locked target adapters**: `@target` factories registered as `target` components; declarative Benchmarks can lock `target` refs and CLI resolves plugin targets without a local wrapper script.
 - **Official V1 plugins**: `rag_qa` (`retrieval_only`, `generation_only`, `e2e`) and `ie` (NER, relations, attributes, nested JSON with explicit alias maps).
 - **Optional Slurm extension**: deterministic job scripts, Job Array recovery, dry-run manifest parity.
 - **CLI**: `evalkit run`, `re-eval`, `compare`, and fail-closed `verify`.
@@ -29,6 +30,7 @@ pip install "evalkit-core[slurm]"
 ```bash
 evalkit --help
 evalkit run --plugin rag_qa --script my_experiment.py --mode e2e --seeds 42 2026
+evalkit run --benchmark bench.yaml --plugin my_project --strict-lock
 evalkit re-eval <RUN_ID> --evaluator <EVALUATOR_ID> --evaluator-version <VERSION>
 evalkit compare <RUN_ID_A> <RUN_ID_B>
 evalkit verify <RUN_ID>
@@ -36,8 +38,9 @@ evalkit verify <RUN_ID>
 
 ## Documentation
 
+- [Documentation](https://docs.lanshi.dev/projects/evalkit/) — usage guide, architecture, API reference, and release notes
 - [Project README](https://github.com/lanshi17/EvalKit/blob/master/README.md)
-- [Usage Guide](https://github.com/lanshi17/EvalKit/blob/master/docs/USAGE.md)
+- [Source usage guide](https://github.com/lanshi17/EvalKit/blob/master/docs/USAGE.md)
 - [SPEC](https://github.com/lanshi17/EvalKit/blob/master/SPEC.md)
 - [Architecture baseline](https://github.com/lanshi17/EvalKit/blob/master/docs/architecture/ARCH-001-evalkit-v1.md)
 - [Repository governance](https://github.com/lanshi17/EvalKit/blob/master/AGENTS.md)
