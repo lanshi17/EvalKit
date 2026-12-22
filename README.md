@@ -9,7 +9,8 @@ EvalKit is a lightweight, plugin-based evaluation toolkit for teams that need tr
 - **Reproducible by default** — frozen `RunManifest`s, digest-locked `ArtifactRef`s, seeds, environment digests, and `judge_config` audit metadata.
 - **Fail-closed, not best-effort** — tampered digests raise `DigestMismatchError`; strict mode never silently falls back to `latest`.
 - **Fast iteration** — zero-inference `re-eval` upgrades evaluators/metrics; multi-seed `compare` reports `mean`, `std`, 95% confidence intervals, `ok_count`, and `skipped_count`.
-- **Clean statistics** — failed/timeout or otherwise inapplicable samples are isolated as `skipped` (`score=None`) instead of polluting means; `mean`/`macro_f1` average valid per-sample scores, while custom `@aggregator`/`micro_f1` cover pooled totals.
+- **Clean statistics** — failed/timeout or otherwise inapplicable samples are isolated as `skipped` (`score=None`) instead of polluting means; `mean`/`macro_f1` average valid per-sample scores, while custom `@aggregator`/`micro_f1` cover pooled totals. Sample-level paired comparisons report missing pairs, paired t/bootstrap statistics, and Holm/BH adjusted p-values across comparison families.
+- **Multi-experiment plans** — declarative `plan`/suite YAML orchestrates stages, gates, contrast families, matrix expansion with config deduplication, exploratory/confirmatory claim scopes, blocked/external boundaries, and shared-baseline reuse with a persisted coupled report.
 - **Domain-neutral core** — `evalkit/core/` stays free of domain logic; RAG QA and IE ship as plugins, and your own plugins register via `evalkit.components` entry points.
 - **Declarative benchmarks** — the same registry accepts Python decorators and locked YAML/JSON benchmark specs; `@aggregator` components and built-in metric specs produce persisted `Report`s.
 - **Laptop to HPC** — one `Runner` contract across local, multiprocessing, and optional Slurm execution (including dry-run script generation and failed-shard recovery).
@@ -22,7 +23,7 @@ EvalKit is a lightweight, plugin-based evaluation toolkit for teams that need tr
 | `evalkit/plugins/rag_qa/` | RAG QA modes (`retrieval_only`, `generation_only`, `e2e`), retrieval/generation/citation/latency/token metrics, injectable Judge protocol |
 | `evalkit/plugins/ie/` | NER/relation/attribute/nested-JSON schemas, canonical JSON normalization with explicit alias locks, entity/relation/field/schema metrics |
 | `evalkit/runtime_slurm/` | Optional Slurm adapter (`sbatch` / `squeue` / `scancel`, Job Array recovery, dry-run manifest parity) |
-| `evalkit/cli/` | `evalkit` CLI: `init`, `run`, `re-eval`, `compare`, `verify`, `validate`, `lock`, `components` |
+| `evalkit/cli/` | `evalkit` CLI: `init`, `run`, `re-eval`, `compare`, `verify`, `prune`, `plan`, `validate`, `lock`, `components` |
 
 ## Quick Start
 
@@ -57,8 +58,10 @@ cd my-eval
 
 # Re-score cached predictions, compare runs, and verify audit integrity
 .venv/bin/evalkit re-eval <RUN_ID> --evaluator <EVALUATOR_ID> --evaluator-version <VERSION>
-.venv/bin/evalkit compare <RUN_ID_A> <RUN_ID_B>
+.venv/bin/evalkit compare <RUN_ID_A> <RUN_ID_B> --family primary --correction holm
 .venv/bin/evalkit verify <RUN_ID> --script my_experiment.py
+.venv/bin/evalkit plan experiments/plan.yaml
+.venv/bin/evalkit prune <FAILED_RUN_ID> --failed-only
 # Offline audit when component definitions are not loaded
 .venv/bin/evalkit verify <RUN_ID> --allow-unresolved
 ```
@@ -75,12 +78,13 @@ All commands write runs under `.evalkit/runs` by default (`--output-dir` to over
 - **[ADR-001](docs/adr/ADR-001-core-contracts.md)** — core contract and registry design decisions.
 - **[ADR-002](docs/adr/ADR-002-v1-completion-contracts.md)** — V1 completion design for benchmarks, reports, intervals, and execution metadata.
 - **[ADR-003](docs/adr/ADR-003-fail-closed-hardening.md)** — V1.1 fail-closed hardening for content locking, strict verification, config digests, and CLI error gates.
+- **[ADR-009](docs/adr/ADR-009-feedback-batch-targets-stats-plans.md)** — 1.2.3 feedback batch: target resolution, paired/family statistics, plan orchestration, failed-run lifecycle, and discovery contracts.
 - **[AGENTS.md](AGENTS.md)** — repository charter, boundaries, and verification rules.
 - **[docs/tasks/](docs/tasks/)** / **[docs/evidence/](docs/evidence/)** — task traces and local verification evidence.
 
 ## Status
 
-V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3), CI/release automation (TASK-011), locked target component plugins plus CLI timeout verification (TASK-012), PyPI documentation URL metadata (TASK-013), PyPI package-description docs link (TASK-014), target helper boundary cleanup (TASK-015, `evalkit-core` 1.0.8), target config/resolution follow-up (TASK-016, `evalkit-core` 1.0.9), P0 runtime configs, locked external resources, and standard target protocol (TASK-017/018/019, `evalkit-core` 1.1.0), P1/P2 rich aggregation, resource components, discovery API, runner retry/HTTP target, governance CLI, artifact store (TASK-020..025, `evalkit-core` 1.2.0), decoupled project initialization (TASK-027, `evalkit-core` 1.2.1), and src-layout project scaffold (TASK-028, `evalkit-core` 1.2.2): **138 tests passing** across PR-1 to PR-5, V1 completion, V1.1 hardening, V1.2 integrity/seed, CI governance, target plugin, release metadata, boundary, runtime-config, resource, target-protocol, aggregation, discovery, remote, store, and project-config suites. GitHub Actions CI/release workflows are configured (type/lint tooling remains unconfigured). Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
+V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3), CI/release automation (TASK-011), locked target component plugins plus CLI timeout verification (TASK-012), PyPI metadata docs links (TASK-013/014), target boundary/config follow-ups (TASK-015/016, 1.0.8/1.0.9), P0 runtime configs/resources/target protocol (TASK-017..019, 1.1.0), P1/P2 aggregation/resources/discovery/runner/governance/store (TASK-020..025, 1.2.0), decoupled project initialization and src-layout scaffold (TASK-027/028, 1.2.1/1.2.2), and the 1.2.3 feedback batch for target resolution, CLI JSON isolation, project context, discovery, paired/family statistics, plan orchestration, and failed-run lifecycle (TASK-029..032, `evalkit-core` 1.2.3): **150 tests passing** across PR-1 to PR-5, V1 completion, V1.1/V1.2/V1.2.3 contracts, CI governance, target plugin, release metadata, boundary, runtime-config, resource, target-protocol, aggregation, discovery, remote, store, project-config, and feedback suites. GitHub Actions CI/release workflows are configured (type/lint tooling remains unconfigured). Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
 
 ## CI & Release
 

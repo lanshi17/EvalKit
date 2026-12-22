@@ -32,7 +32,9 @@ evalkit/
 │   ├── hashing.py                # Canonical JSON + 源码/文件 SHA256（大文件分片）
 │   ├── runner.py                 # Runner 协议 + LocalRunner / MultiprocessingRunner
 │   ├── targets.py                # target 工厂构造、Target 协议、predict_with_target、内置 target_predict 与 resolve_target
-│   ├── ledger.py                 # Manifest 持久化、ExecutionRecord 缓存、re_eval 重评分、统计对比
+│   ├── ledger.py                 # Manifest 持久化、ExecutionRecord 缓存、re_eval 重评分、统计对比、run_health/prune
+│   ├── stats.py                  # paired_t_test / paired_bootstrap / Holm-BH p 值校正
+│   ├── plan.py                   # PlanSpec/StageSpec/ExperimentSpec/ContrastSpec/GateSpec 与矩阵展开/校验
 │   ├── report.py                 # MetricResult → [Aggregator] → Report 聚合与持久化
 │   └── errors.py                 # SchemaError, DigestMismatchError, RegistryConflictError
 ├── runtime_slurm/                # 【独立算力扩展包】SlurmRunner（sbatch/squeue/scancel/Job Array）
@@ -323,6 +325,16 @@ judge_config:
 - strict verify 要求全部 manifest 引用可解析（显式 `--allow-unresolved` 可离线核验）；metric error 默认阻断 CLI 退出与 verify。
 - 组件 digest 纳入显式 `config`/aggregator options；`compare` 与 Report 共用 `MetricSpec` 聚合/缺失策略语义。
 - `MetricSpec.value_range` 解析期校验；CLI 脚本目录导入与 `--config`/`--summary-only`；目标指纹标准协议与 fail-closed 回退。
+
+### 1.2.3 Target 解析、配对统计、计划编排与失败 run 生命周期（TASK-029..TASK-032）
+
+- `RunManifest` 增加默认值兼容的 `stage_id`/`experiment_id`/`family_id`/`claim_scope`/`confirmatory_allowed`/`tags`；`eval_run`/`run_benchmark` 接受并记录，`confirmatory_allowed=True` 必须搭配 `claim_scope="confirmatory"`。
+- `eval_run(..., target=...)` 自动解析 `@target` builder / 组件记录 / target `ArtifactRef` 并在运行前编译 target；`target_ref` 不一致、kind 错误或内置 `target_predict` 目标不合法时在 dataset 求值/manifest 落盘前抛 `SchemaError`。CLI stdout 仅输出 JSON，组件/target 诊断转 stderr，`--output FILE` 原子写 JSON。
+- `evalkit.core.stats` 与 `compare`/`compare_family` 提供样本级配对统计、缺失配对报告、样本指纹一致性 fail-closed 校验与 Holm/BH 族校正；`ComparisonResult.as_dict()` 增加 `family` 字段（未声明时为 `null`）。
+- `evalkit.core.plan` 与 `evalkit plan PLAN.yaml` 提供 stage/experiment/contrast/gate 声明、矩阵轴展开与配置去重、claim scope 隔离、blocked/external 阶段、共享基线复用校验、in-process target 缓存与持久化耦合报告；门控失败返回 `status="gated"` 与非零退出。
+- `ExperimentLedger.run_health`/`prune`、`eval_run(..., rerun_failed=True)`、CLI `prune`/`run --rerun-failed` 提供失败 run 清理与替换；同 `run_id` manifest 冲突输出差异字段与恢复建议。
+- `verify`/`compare`/`re-eval`/`prune` 支持 `--project`；`register_components` 默认返回含内置 `target_predict` 的完整 `ComponentRecord` 列表；插件前缀规则为 `id == plugin` 或 `<plugin>_`/`<plugin>.` 前缀。
+- 设计记录见 [ADR-009](../adr/ADR-009-feedback-batch-targets-stats-plans.md)。
 
 ### V1.1.1 账本完整性 fail-closed 与校验文档（TASK-010）
 

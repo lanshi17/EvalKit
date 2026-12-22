@@ -19,11 +19,17 @@ from evalkit.core import (
     COMPONENT_KINDS,
     ComponentRecord,
     ComponentRegistry,
+    DataSection,
     ExperimentLedger,
     LocalRunner,
     MultiprocessingRunner,
     ProjectConfig,
+    RuntimeSection,
+    ScoringSection,
+    TargetSection,
     call_target_builder,
+    canonical_json,
+    dataset_content_digest,
     eval_run,
     load_benchmark,
     load_project,
@@ -31,24 +37,65 @@ from evalkit.core import (
     register_builtin_target_test,
     resolve_target,
     run_benchmark,
+    sha256_obj,
 )
 from evalkit.core.factories import call_factory
 from evalkit.core.errors import EvalKitError
+from evalkit.core.ledger import (
+    compute_target_fingerprint,
+    environment_digest,
+    manifest_difference_fields,
+    runtime_config_digest,
+)
+from evalkit.core.plan import (
+    PlanExperiment,
+    expand_plan_experiments,
+    load_plan,
+)
 from evalkit.core.resources import validate_resources
 from evalkit.core.runner import normalize_samples
 from evalkit.runtime_slurm import SlurmConfig, SlurmRunner
 
 DEFAULT_OUTPUT_DIR = ".evalkit/runs"
+_JSON_STDOUT: Any = None
 
 
 class CliError(Exception):
     """Expected command-line usage or orchestration failure."""
 
 
-def _emit(payload: Mapping[str, Any], *, stream: Any = None) -> None:
-    target = stream if stream is not None else sys.stdout
-    target.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
-    target.write("\n")
+def _write_output_file(path: str | Path, text: str) -> Path:
+    destination = Path(path)
+    if destination.exists() and destination.is_dir():
+        raise CliError(f"Output path is a directory: {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(
+        f".{destination.name}.{os.getpid()}.tmp"
+    )
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return destination
+
+
+def _emit(
+    payload: Mapping[str, Any],
+    *,
+    stream: Any = None,
+    output_path: str | Path | None = None,
+) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if output_path is not None and str(output_path) != "-":
+        _write_output_file(output_path, text)
+    target = (
+        stream
+        if stream is not None
+        else (_JSON_STDOUT if _JSON_STDOUT is not None else sys.stdout)
+    )
+    target.write(text)
     target.flush()
 
 
@@ -589,6 +636,41 @@ def _apply_project_defaults(
         args.aggregator = project.scoring.aggregator
     if args.aggregator_version is None:
         args.aggregator_version = project.scoring.aggregator_version
+    if getattr(args, "resource_base_dir", None) is None and project.data.resources:
+        args.resource_base_dir = str(project.root)
+
+
+def _apply_common_project_context(
+    args: argparse.Namespace,
+    *,
+    include_scoring_defaults: bool = False,
+) -> ProjectConfig | None:
+    project = _project_from_args(args)
+    if project is None:
+        if getattr(args, "output_dir", None) is None:
+            args.output_dir = DEFAULT_OUTPUT_DIR
+        return None
+    if getattr(args, "script", None) is None and project.script:
+        args.script = _project_path(project, project.script)
+    if hasattr(args, "plugin") and getattr(args, "plugin", None) is None and project.plugin:
+        args.plugin = project.plugin
+    if getattr(args, "output_dir", None) is None:
+        args.output_dir = _project_path(project, project.runtime.output_dir)
+    if getattr(args, "resource_base_dir", None) is None and project.data.resources:
+        args.resource_base_dir = str(project.root)
+    if include_scoring_defaults:
+        if getattr(args, "evaluator", None) is None and project.scoring.evaluator:
+            if hasattr(args, "evaluator"):
+                args.evaluator = [project.scoring.evaluator]
+            else:
+                args.evaluator = project.scoring.evaluator
+        if getattr(args, "evaluator_version", None) is None and project.scoring.evaluator_version:
+            args.evaluator_version = project.scoring.evaluator_version
+        if getattr(args, "aggregator", None) is None and project.scoring.aggregator:
+            args.aggregator = project.scoring.aggregator
+        if getattr(args, "aggregator_version", None) is None and project.scoring.aggregator_version:
+            args.aggregator_version = project.scoring.aggregator_version
+    return project
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -719,6 +801,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 max_retries=getattr(args, "max_retries", None),
                 retry_backoff_s=getattr(args, "retry_backoff_s", None),
                 aggregator=aggregator_value,
+                rerun_failed=bool(getattr(args, "rerun_failed", False)),
             )
         else:
             seeds = _effective_seeds(args, project)
@@ -790,6 +873,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 max_retries=getattr(args, "max_retries", None),
                 retry_backoff_s=getattr(args, "retry_backoff_s", None),
                 aggregator=aggregator_value,
+                rerun_failed=bool(getattr(args, "rerun_failed", False)),
             )
     finally:
         if domain_mode is not None:
@@ -850,7 +934,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             ),
         }
         payload["slurm"] = slurm_payload
-    _emit(payload)
+    _emit(payload, output_path=getattr(args, "output", None))
     if metric_error_count and not allow_metric_errors:
         _emit_error(
             f"Run {result.run_id!r} contains {metric_error_count} metric error(s); "
@@ -969,6 +1053,14 @@ def _select_reeval_evaluators(
 
 
 def _cmd_re_eval(args: argparse.Namespace) -> int:
+    project = _apply_common_project_context(
+        args,
+        include_scoring_defaults=True,
+    )
+    if project is not None and args.mode is None:
+        args.mode = project.mode
+    if args.mode is None:
+        args.mode = "e2e"
     output_dir = Path(args.output_dir)
     ledger = ExperimentLedger(output_dir)
     domain_mode = _domain_mode(args.mode)
@@ -1028,7 +1120,7 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
         payload["metric_results"] = [
             item.model_dump(mode="json") for item in result.metric_results
         ]
-    _emit(payload)
+    _emit(payload, output_path=getattr(args, "output", None))
     if metric_error_count and not allow_metric_errors:
         _emit_error(
             f"Run {result.run_id!r} contains {metric_error_count} metric error(s); "
@@ -1039,7 +1131,36 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_cli_contrasts(raw: Sequence[str] | None) -> Any:
+    if not raw:
+        return None
+    contrasts: list[dict[str, str]] = []
+    for item in raw:
+        text = str(item)
+        contrast_id: str | None = None
+        if "=" in text:
+            left, right = text.split("=", 1)
+            if ":" in right:
+                contrast_id = left
+                text = right
+        if ":" not in text:
+            raise CliError(
+                f"Invalid --contrast value {item!r}; expected baseline:candidate "
+                "or id=baseline:candidate"
+            )
+        baseline, candidate = text.split(":", 1)
+        entry: dict[str, str] = {
+            "baseline": baseline.strip(),
+            "candidate": candidate.strip(),
+        }
+        if contrast_id is not None:
+            entry["id"] = contrast_id.strip()
+        contrasts.append(entry)
+    return contrasts
+
+
 def _cmd_compare(args: argparse.Namespace) -> int:
+    _apply_common_project_context(args, include_scoring_defaults=True)
     output_dir = Path(args.output_dir)
     ledger = ExperimentLedger(output_dir)
     registry, _namespace, _script_components = _build_registry(
@@ -1054,17 +1175,23 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         aggregator=(
             aggregator_record.ref if aggregator_record is not None else None
         ),
+        family=getattr(args, "family", None),
+        contrasts=_parse_cli_contrasts(getattr(args, "contrast", None)),
+        correction=getattr(args, "correction", "holm"),
+        bootstrap_resamples=getattr(args, "bootstrap_resamples", 2000),
+        bootstrap_seed=getattr(args, "bootstrap_seed", 42),
     )
     payload = {
         "status": "ok",
         "command": "compare",
         **comparison.as_dict(),
     }
-    _emit(payload)
+    _emit(payload, output_path=getattr(args, "output", None))
     return 0
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
+    _apply_common_project_context(args)
     output_dir = Path(args.output_dir)
     ledger = ExperimentLedger(output_dir)
     registry, _namespace, _script_components = _build_registry(
@@ -1115,7 +1242,1172 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "report_path": str(report_path),
         "report": report.model_dump(mode="json") if report is not None else None,
     }
-    _emit(payload)
+    _emit(payload, output_path=getattr(args, "output", None))
+    return 0
+
+
+def _plan_relative(base: Path, value: str | None) -> str | None:
+    if value is None:
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        path = base / path
+    return str(path.resolve())
+
+
+def _plan_experiment_project(
+    project_base: ProjectConfig,
+    experiment: PlanExperiment,
+    plan_root: Path,
+) -> ProjectConfig:
+    spec = experiment.spec
+    script = spec.script if spec.script is not None else project_base.script
+    if script is not None:
+        script_base = plan_root if spec.script is not None else project_base.root
+        script = _plan_relative(script_base, script)
+    try:
+        data = DataSection(
+            dataset=spec.dataset if spec.dataset is not None else project_base.data.dataset,
+            version=spec.dataset_version if spec.dataset_version is not None else project_base.data.version,
+            config=spec.dataset_config if spec.dataset_config is not None else project_base.data.config,
+            resources=project_base.data.resources,
+        )
+        target = TargetSection(
+            target=spec.target if spec.target is not None else project_base.target.target,
+            version=spec.target_version if spec.target_version is not None else project_base.target.version,
+            config=spec.target_config if spec.target_config is not None else project_base.target.config,
+            fingerprint=(
+                spec.target_fingerprint
+                if spec.target_fingerprint is not None
+                else project_base.target.fingerprint
+            ),
+        )
+        scoring = ScoringSection(
+            evaluator=spec.evaluator if spec.evaluator is not None else project_base.scoring.evaluator,
+            evaluator_version=(
+                spec.evaluator_version
+                if spec.evaluator_version is not None
+                else project_base.scoring.evaluator_version
+            ),
+            metrics=(
+                list(spec.metrics)
+                if spec.metrics is not None
+                else list(project_base.scoring.metrics)
+            ),
+            aggregator=(
+                spec.aggregator
+                if spec.aggregator is not None
+                else project_base.scoring.aggregator
+            ),
+            aggregator_version=(
+                spec.aggregator_version
+                if spec.aggregator_version is not None
+                else project_base.scoring.aggregator_version
+            ),
+            judge_config=(
+                spec.judge_config
+                if spec.judge_config is not None
+                else project_base.scoring.judge_config
+            ),
+        )
+        runtime = RuntimeSection(
+            runtime=project_base.runtime.runtime,
+            concurrency=project_base.runtime.concurrency,
+            timeout_s=project_base.runtime.timeout_s,
+            max_retries=project_base.runtime.max_retries,
+            retry_backoff_s=project_base.runtime.retry_backoff_s,
+            seeds=(
+                list(spec.seeds)
+                if spec.seeds is not None
+                else list(project_base.runtime.seeds)
+            ),
+            output_dir=project_base.runtime.output_dir,
+        )
+    except Exception as exc:  # noqa: BLE001 - pydantic validation is a plan usage error
+        raise CliError(
+            f"Experiment {experiment.experiment_id!r} has an invalid effective config: {exc}"
+        ) from exc
+    return ProjectConfig(
+        schema_version=project_base.schema_version,
+        name=project_base.name,
+        benchmark_id=spec.benchmark_id if spec.benchmark_id is not None else project_base.benchmark_id,
+        mode=spec.mode if spec.mode is not None else project_base.mode,
+        plugin=spec.plugin if spec.plugin is not None else project_base.plugin,
+        script=script,
+        test=spec.test if spec.test is not None else project_base.test,
+        test_version=(
+            spec.test_version
+            if spec.test_version is not None
+            else project_base.test_version
+        ),
+        data=data,
+        target=target,
+        runtime=runtime,
+        scoring=scoring,
+        root=project_base.root,
+    )
+
+
+def _plan_experiment_metadata(plan: Any, experiment: PlanExperiment) -> dict[str, Any]:
+    stage = plan.stages[experiment.stage_id]
+    family_id = (
+        experiment.spec.family_id
+        or stage.family_id
+        or plan.family_id
+        or plan.plan_id
+    )
+    tags: list[str] = []
+    for item in [*plan.tags, *stage.tags, *experiment.spec.tags]:
+        if item not in tags:
+            tags.append(item)
+    return {
+        "stage_id": experiment.stage_id,
+        "experiment_id": experiment.experiment_id,
+        "family_id": family_id,
+        "claim_scope": stage.claim_scope,
+        "confirmatory_allowed": stage.resolved_confirmatory_allowed(),
+        "tags": tags,
+    }
+
+
+def _plan_config_digest(
+    *,
+    plan: Any,
+    project_path: Path,
+    project: ProjectConfig,
+    metadata: Mapping[str, Any],
+) -> str:
+    payload = {
+        "plan_id": plan.plan_id,
+        "project": str(project_path.resolve()),
+        "benchmark_id": project.benchmark_id,
+        "mode": project.mode,
+        "plugin": project.plugin,
+        "script": project.script,
+        "test": project.test,
+        "test_version": project.test_version,
+        "data": project.data.model_dump(mode="json"),
+        "target": project.target.model_dump(mode="json"),
+        "runtime": {
+            "runtime": project.runtime.runtime,
+            "concurrency": project.runtime.concurrency,
+            "timeout_s": project.runtime.timeout_s,
+            "max_retries": project.runtime.max_retries,
+            "retry_backoff_s": project.runtime.retry_backoff_s,
+            "seeds": list(project.runtime.seeds),
+        },
+        "scoring": project.scoring.model_dump(mode="json"),
+        "metadata": {
+            key: value
+            for key, value in metadata.items()
+            if key != "experiment_id"
+        },
+    }
+    return sha256_obj(payload)
+
+
+def _plan_runner(runtime: RuntimeSection) -> Any:
+    if runtime.runtime == "mp":
+        return MultiprocessingRunner(
+            concurrency=runtime.concurrency,
+            timeout_s=runtime.timeout_s,
+            max_retries=0 if runtime.max_retries is None else runtime.max_retries,
+            retry_backoff_s=0.0 if runtime.retry_backoff_s is None else runtime.retry_backoff_s,
+        )
+    return LocalRunner(
+        concurrency=runtime.concurrency,
+        timeout_s=runtime.timeout_s,
+        max_retries=0 if runtime.max_retries is None else runtime.max_retries,
+        retry_backoff_s=0.0 if runtime.retry_backoff_s is None else runtime.retry_backoff_s,
+    )
+
+
+def _plan_expected_resources(
+    project: ProjectConfig,
+    registry: ComponentRegistry,
+    evaluator_record: ComponentRecord,
+    *,
+    strict_lock: bool,
+) -> list[Any]:
+    declared: list[Any] = list(project.data.resources)
+    metadata = evaluator_record.metadata if isinstance(evaluator_record.metadata, Mapping) else {}
+    declared.extend(metadata.get("resources") or ())
+    for ref in _evaluator_metric_refs(evaluator_record):
+        try:
+            metric_record = registry.resolve_ref(
+                ref,
+                kind="metric",
+                strict_lock=strict_lock,
+            )
+        except EvalKitError:
+            continue
+        metric_metadata = (
+            metric_record.metadata
+            if isinstance(metric_record.metadata, Mapping)
+            else {}
+        )
+        declared.extend(metric_metadata.get("resources") or ())
+    return validate_resources(declared, base_dir=project.root)
+
+
+def _plan_unique_metric_refs(record: ComponentRecord) -> list[ArtifactRef]:
+    unique: list[ArtifactRef] = []
+    seen: set[tuple[str, str, str]] = set()
+    for ref in _evaluator_metric_refs(record):
+        key = (ref.artifact_id, ref.version, ref.digest)
+        if key not in seen:
+            seen.add(key)
+            unique.append(ref)
+    return unique
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    try:
+        return canonical_json(left) == canonical_json(right)
+    except EvalKitError:
+        return left == right
+
+
+def _plan_existing_run_differences(
+    *,
+    manifest_dump: Mapping[str, Any],
+    expected: Mapping[str, Any],
+) -> list[str]:
+    differences: list[str] = []
+    for field, expected_value in expected.items():
+        if field not in manifest_dump:
+            differences.append(field)
+            continue
+        if not _json_equal(manifest_dump[field], expected_value):
+            differences.append(field)
+    return sorted(differences)
+
+
+def _run_plan_experiment(
+    *,
+    plan: Any,
+    plan_root: Path,
+    project_path: Path,
+    project: ProjectConfig,
+    experiment: PlanExperiment,
+    metadata: Mapping[str, Any],
+    config_digest: str,
+    ledger: ExperimentLedger,
+    registry_cache: dict[tuple[Any, ...], Any],
+    target_cache: dict[tuple[Any, ...], Any],
+    context: dict[str, Any],
+    rerun_failed: bool,
+    strict_lock: bool,
+) -> dict[str, Any]:
+    stage = plan.stages[experiment.stage_id]
+    domain_mode = (
+        None
+        if project.mode in ("local", "mp", "slurm")
+        else project.mode
+    )
+    previous_mode = os.environ.get("EVALKIT_CLI_MODE")
+    if domain_mode is not None:
+        os.environ["EVALKIT_CLI_MODE"] = domain_mode
+    try:
+        cache_key = (project.script, project.mode)
+        if cache_key not in registry_cache:
+            registry_cache[cache_key] = _build_registry(
+                script=project.script,
+                config=None,
+            )
+        registry, namespace, script_components = registry_cache[cache_key]
+        dataset_record = _select_record(
+            registry,
+            "dataset",
+            name=project.data.dataset,
+            version=project.data.version,
+            script_components=script_components,
+        )
+        test_record = _select_record(
+            registry,
+            "test",
+            name=project.test,
+            version=project.test_version,
+            plugin=project.plugin,
+            script_components=script_components,
+        )
+        evaluator_record = _select_record(
+            registry,
+            "evaluator",
+            name=project.scoring.evaluator,
+            version=project.scoring.evaluator_version,
+            plugin=project.plugin,
+            mode=domain_mode,
+            script_components=script_components,
+        )
+        if project.scoring.metrics and not _declares_metrics(
+            evaluator_record,
+            project.scoring.metrics,
+            None,
+        ):
+            raise CliError(
+                f"Evaluator {evaluator_record.ref.artifact_id!r} does not "
+                "declare the metrics listed in project scoring config"
+            )
+        aggregator_args = argparse.Namespace(
+            aggregator=project.scoring.aggregator,
+            aggregator_version=project.scoring.aggregator_version,
+        )
+        aggregator_record = _select_aggregator(aggregator_args, registry)
+        aggregator_ref = (
+            aggregator_record.ref if aggregator_record is not None else None
+        )
+        target_args = argparse.Namespace(
+            target=project.target.target,
+            target_version=project.target.version,
+            plugin=project.plugin,
+            strict_lock=strict_lock,
+        )
+        target_key = (
+            "target",
+            project.script,
+            project.mode,
+            project.target.target,
+            project.target.version,
+            project.plugin,
+            canonical_json(project.target.config)
+            if project.target.config is not None
+            else None,
+            project.target.fingerprint,
+            strict_lock,
+        )
+        if plan.reuse_targets and target_key in target_cache:
+            target, target_ref = target_cache[target_key]
+        else:
+            target, target_ref = _resolve_cli_target(
+                target_args,
+                registry,
+                namespace,
+                script_components,
+                project.target.config,
+            )
+            if plan.reuse_targets:
+                target_cache[target_key] = (target, target_ref)
+        target_fp = (
+            project.target.fingerprint
+            if project.target.fingerprint is not None
+            else compute_target_fingerprint(target, target_ref=target_ref)
+        )
+        runner = _plan_runner(project.runtime)
+        expected_resources = _plan_expected_resources(
+            project,
+            registry,
+            evaluator_record,
+            strict_lock=strict_lock,
+        )
+        metric_refs = _plan_unique_metric_refs(evaluator_record)
+        seed_values = list(project.runtime.seeds)
+        if len(seed_values) != 1:
+            raise CliError(
+                f"Experiment {experiment.experiment_id!r} resolved seeds "
+                f"{seed_values}; plans require exactly one seed per experiment "
+                "(declare explicit seeds or split multi-seed experiments)"
+            )
+        seed_value = seed_values[0]
+        run_dir = ledger.run_dir(experiment.run_id)
+        run_record: dict[str, Any] = {
+            "experiment_id": experiment.experiment_id,
+            "base_id": experiment.base_id,
+            "stage_id": experiment.stage_id,
+            "run_id": experiment.run_id,
+            "config_digest": config_digest,
+            "metadata": dict(metadata),
+            "axis_values": dict(experiment.axis_values),
+            "manifest_path": str(run_dir / "manifest.json"),
+            "report_path": str(run_dir / "report.json"),
+        }
+        context[experiment.run_id] = {
+            "registry": registry,
+            "aggregator_ref": aggregator_ref,
+            "stage_id": experiment.stage_id,
+            "experiment_id": experiment.experiment_id,
+        }
+        if run_dir.exists():
+            if not (run_dir / "manifest.json").is_file():
+                if rerun_failed:
+                    ledger.prune(experiment.run_id, only_failed=True)
+                else:
+                    raise CliError(
+                        f"Existing run directory {str(run_dir)!r} has no manifest; "
+                        f"remove it with `evalkit prune {experiment.run_id}` or use "
+                        "--rerun-failed"
+                    )
+            else:
+                health = ledger.run_health(experiment.run_id)
+                if health["state"] != "complete":
+                    if rerun_failed:
+                        ledger.prune(experiment.run_id, only_failed=True)
+                    else:
+                        raise CliError(
+                            f"Existing run {experiment.run_id!r} is {health['state']} "
+                            f"(failed={health['failed_count']}, timeout="
+                            f"{health['timeout_count']}, metric_errors="
+                            f"{health['metric_error_count']}, missing="
+                            f"{health['missing_files']}); remove it with "
+                            f"`evalkit prune {experiment.run_id} --failed-only` or "
+                            "run the plan with --rerun-failed"
+                        )
+        if ledger.exists(experiment.run_id):
+            health = ledger.run_health(experiment.run_id)
+            if health["state"] == "complete":
+                manifest = ledger.load_manifest(experiment.run_id)
+                if stage.claim_scope == "confirmatory" and (
+                    manifest.claim_scope != "confirmatory"
+                    or not manifest.confirmatory_allowed
+                ):
+                    raise CliError(
+                        f"Confirmatory stage {experiment.stage_id!r} cannot reuse "
+                        f"run {experiment.run_id!r} created with claim_scope="
+                        f"{manifest.claim_scope!r}, confirmatory_allowed="
+                        f"{manifest.confirmatory_allowed!r}"
+                    )
+                raw_samples = call_factory(
+                    dataset_record.target,
+                    project.data.config,
+                    label="Dataset",
+                )
+                samples = normalize_samples(raw_samples)
+                expected_fields: dict[str, Any] = {
+                    "benchmark_id": project.benchmark_id,
+                    "seed": seed_value,
+                    "dataset": dataset_record.ref.model_dump(mode="json"),
+                    "dataset_content_digest": dataset_content_digest(samples),
+                    "test": test_record.ref.model_dump(mode="json"),
+                    "target": (
+                        target_ref.model_dump(mode="json")
+                        if target_ref is not None
+                        else None
+                    ),
+                    "target_fingerprint": target_fp,
+                    "evaluators": [evaluator_record.ref.model_dump(mode="json")],
+                    "metrics": [ref.model_dump(mode="json") for ref in metric_refs],
+                    "dataset_config": project.data.config,
+                    "target_config": project.target.config,
+                    "judge_config": project.scoring.judge_config,
+                    "resources": [
+                        ref.model_dump(mode="json") for ref in expected_resources
+                    ],
+                    "runtime_name": runner.runtime_name,
+                    "runtime_config_digest": runtime_config_digest(
+                        runner,
+                        project.runtime.timeout_s,
+                    ),
+                    "env_digest": environment_digest(),
+                }
+                manifest_dump = manifest.model_dump(mode="json")
+                differences = _plan_existing_run_differences(
+                    manifest_dump=manifest_dump,
+                    expected=expected_fields,
+                )
+                if differences:
+                    raise CliError(
+                        f"Existing run {experiment.run_id!r} does not match plan "
+                        f"experiment {experiment.experiment_id!r} "
+                        f"(differing fields: {', '.join(differences)}); use a "
+                        "different run_id, prune the run, or use --rerun-failed "
+                        "when the run failed"
+                    )
+                report = ledger.load_report(experiment.run_id)
+                run_record["action"] = "reused"
+                run_record["status"] = health["state"]
+                run_record["metric_summary"] = _metric_summary(report)
+                run_record["manifest_metadata"] = {
+                    "stage_id": manifest.stage_id,
+                    "experiment_id": manifest.experiment_id,
+                    "family_id": manifest.family_id,
+                    "claim_scope": manifest.claim_scope,
+                    "confirmatory_allowed": manifest.confirmatory_allowed,
+                    "tags": list(manifest.tags),
+                }
+                return run_record
+        result = eval_run(
+            dataset=dataset_record.ref,
+            test=test_record.ref,
+            evaluator=evaluator_record.ref,
+            target=target,
+            target_ref=target_ref,
+            seeds=[seed_value],
+            benchmark_id=project.benchmark_id,
+            runner=runner,
+            ledger=ledger,
+            registry=registry,
+            strict_lock=strict_lock,
+            run_id=experiment.run_id,
+            judge_config=project.scoring.judge_config,
+            dataset_config=project.data.config,
+            target_config=project.target.config,
+            resources=project.data.resources,
+            resource_base_dir=project.root,
+            target_fingerprint=project.target.fingerprint,
+            aggregator=aggregator_ref,
+            stage_id=metadata["stage_id"],
+            experiment_id=metadata["experiment_id"],
+            family_id=metadata["family_id"],
+            claim_scope=metadata["claim_scope"],
+            confirmatory_allowed=metadata["confirmatory_allowed"],
+            tags=metadata["tags"],
+            rerun_failed=False,
+        )
+        run_record["action"] = "executed"
+        run_record["status"] = ledger.run_health(experiment.run_id)["state"]
+        run_record["metric_summary"] = _metric_summary(result.report)
+        run_record["manifest_metadata"] = dict(metadata)
+        return run_record
+    finally:
+        if domain_mode is not None:
+            if previous_mode is None:
+                os.environ.pop("EVALKIT_CLI_MODE", None)
+            else:
+                os.environ["EVALKIT_CLI_MODE"] = previous_mode
+
+
+def _merged_plan_registry(context: Mapping[str, Any], run_ids: Sequence[str]) -> ComponentRegistry:
+    merged = ComponentRegistry()
+    for run_id in run_ids:
+        entry = context.get(run_id)
+        if entry is None:
+            continue
+        source = entry["registry"]
+        for record in source.components():
+            try:
+                merged.register(
+                    record.kind,
+                    record.ref,
+                    record.target,
+                    metadata=dict(record.metadata),
+                )
+            except EvalKitError as exc:
+                raise CliError(
+                    f"Cannot merge component registries for comparison: {exc}"
+                ) from exc
+    return merged
+
+
+def _plan_family_contrasts(plan: Any, family: str) -> list[tuple[str, Any]]:
+    return [
+        (contrast_id, contrast)
+        for contrast_id, contrast in plan.contrasts.items()
+        if contrast.family == family
+    ]
+
+
+def _plan_family_payload(
+    *,
+    plan: Any,
+    family: str,
+    run_by_experiment: Mapping[str, str],
+    ledger: ExperimentLedger,
+    context: Mapping[str, Any],
+    strict_lock: bool,
+    bootstrap_resamples: int,
+    bootstrap_seed: int,
+) -> dict[str, Any]:
+    contrasts = _plan_family_contrasts(plan, family)
+    if not contrasts:
+        raise CliError(f"Unknown contrast family: {family!r}")
+    contrast_payload: list[dict[str, str]] = []
+    run_ids: list[str] = []
+    missing_runs: list[str] = []
+    for contrast_id, contrast in contrasts:
+        baseline = run_by_experiment.get(contrast.baseline)
+        candidate = run_by_experiment.get(contrast.candidate)
+        if baseline is None or candidate is None:
+            raise CliError(
+                f"Contrast {contrast_id!r} references an unknown experiment"
+            )
+        contrast_payload.append(
+            {"id": contrast_id, "baseline": baseline, "candidate": candidate}
+        )
+        for run_id in (baseline, candidate):
+            if run_id not in run_ids:
+                run_ids.append(run_id)
+            if not ledger.exists(run_id) and run_id not in missing_runs:
+                missing_runs.append(run_id)
+    if missing_runs:
+        return {
+            "family_id": family,
+            "status": "incomplete",
+            "reason": f"missing persisted runs: {missing_runs}",
+            "correction": contrasts[0][1].correction,
+            "size": 0,
+            "contrasts": contrast_payload,
+            "tests": [],
+        }
+    metric_lists = [tuple(contrast.metrics) for _, contrast in contrasts]
+    if all(not item for item in metric_lists):
+        metrics_filter: list[str] | None = None
+    elif len(set(metric_lists)) == 1:
+        metrics_filter = list(metric_lists[0])
+    else:
+        raise CliError(
+            f"Contrasts in family {family!r} must declare the same metrics list "
+            "or leave it empty"
+        )
+    aggregator_refs = {
+        context[run_id]["aggregator_ref"]
+        for run_id in run_ids
+        if run_id in context
+    }
+    if len(aggregator_refs) > 1:
+        raise CliError(
+            f"Contrast family {family!r} mixes different aggregator overrides; "
+            "split the family"
+        )
+    aggregator_ref = next(iter(aggregator_refs), None)
+    registry = _merged_plan_registry(context, run_ids)
+    comparison = ledger.compare(
+        run_ids,
+        strict_lock=strict_lock,
+        registry=registry,
+        aggregator=aggregator_ref,
+        family=family,
+        contrasts=contrast_payload,
+        correction=contrasts[0][1].correction,
+        bootstrap_resamples=bootstrap_resamples,
+        bootstrap_seed=bootstrap_seed,
+        metrics=metrics_filter,
+    )
+    payload = comparison.family
+    if payload is None:  # pragma: no cover - defensive
+        raise CliError(f"Family comparison produced no payload for {family!r}")
+    payload = dict(payload)
+    payload["status"] = "ok"
+    return payload
+
+
+def _plan_gate_result(
+    gate: Any,
+    *,
+    stage_id: str,
+    family_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    contrast_id = gate.contrast
+    matching = [
+        test
+        for test in family_payload.get("tests", [])
+        if test.get("contrast") == contrast_id
+    ]
+    if not matching:
+        return {
+            "id": gate.id or f"{contrast_id}:{gate.metric}",
+            "contrast": contrast_id,
+            "metric": gate.metric,
+            "stage_id": stage_id,
+            "passed": False,
+            "reasons": [
+                f"family {family_payload.get('family_id')!r} is incomplete or has "
+                f"no tests for contrast {contrast_id!r}"
+            ],
+            "conditions": [],
+        }
+    selected = None
+    for test in matching:
+        metric_id = test.get("metric_id")
+        metric_key = test.get("metric")
+        version = test.get("version")
+        if gate.metric in (
+            metric_id,
+            metric_key,
+            f"{metric_id}@{version}",
+        ):
+            selected = test
+            break
+    if selected is None:
+        return {
+            "id": gate.id or f"{contrast_id}:{gate.metric}",
+            "contrast": contrast_id,
+            "metric": gate.metric,
+            "stage_id": stage_id,
+            "passed": False,
+            "reasons": [
+                f"metric {gate.metric!r} not found in contrast {contrast_id!r}"
+            ],
+            "conditions": [],
+        }
+    paired = selected.get("paired", {})
+    delta = paired.get("mean_diff")
+    candidate_value = paired.get("candidate_value")
+    baseline_value = paired.get("baseline_value")
+    p_adjusted = selected.get("p_adjusted")
+    conditions: list[dict[str, Any]] = []
+    reasons: list[str] = []
+
+    def add_condition(name: str, expected: Any, actual: Any) -> None:
+        passed = bool(expected)
+        conditions.append(
+            {
+                "name": name,
+                "actual": actual,
+                "passed": passed,
+            }
+        )
+        if not passed:
+            reasons.append(f"{name} failed (actual={actual!r})")
+
+    if gate.require_no_errors:
+        errors = paired.get("error_counts") or {}
+        error_total = sum(int(value or 0) for value in errors.values())
+        add_condition("no_metric_errors", error_total == 0, error_total)
+        add_condition("paired_samples_present", int(paired.get("n") or 0) > 0, paired.get("n"))
+    if gate.min_delta is not None:
+        add_condition(
+            "min_delta",
+            delta is not None and delta >= gate.min_delta,
+            delta,
+        )
+    if gate.max_delta is not None:
+        add_condition(
+            "max_delta",
+            delta is not None and delta <= gate.max_delta,
+            delta,
+        )
+    if gate.min_value is not None:
+        add_condition(
+            "min_value",
+            candidate_value is not None and candidate_value >= gate.min_value,
+            candidate_value,
+        )
+    if gate.max_value is not None:
+        add_condition(
+            "max_value",
+            candidate_value is not None and candidate_value <= gate.max_value,
+            candidate_value,
+        )
+    if gate.max_p_adjusted is not None:
+        add_condition(
+            "max_p_adjusted",
+            p_adjusted is not None and p_adjusted <= gate.max_p_adjusted,
+            p_adjusted,
+        )
+    passed = all(item["passed"] for item in conditions)
+    return {
+        "id": gate.id or f"{contrast_id}:{gate.metric}",
+        "contrast": contrast_id,
+        "metric": gate.metric,
+        "stage_id": stage_id,
+        "passed": passed,
+        "reasons": reasons,
+        "conditions": conditions,
+        "mean_diff": delta,
+        "baseline_value": baseline_value,
+        "candidate_value": candidate_value,
+        "p_value": selected.get("p_value"),
+        "p_adjusted": p_adjusted,
+        "p_holm": selected.get("p_holm"),
+        "p_bh": selected.get("p_bh"),
+    }
+
+
+def _plan_stage_order(plan: Any) -> list[str]:
+    ordered: list[str] = []
+    remaining = list(plan.stages)
+    while remaining:
+        progressed = False
+        for stage_id in list(remaining):
+            dependencies = plan.stages[stage_id].depends_on
+            if all(dependency in ordered for dependency in dependencies):
+                ordered.append(stage_id)
+                remaining.remove(stage_id)
+                progressed = True
+        if not progressed:
+            raise CliError("Plan stages contain a dependency cycle")
+    return ordered
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    plan_path = Path(args.plan)
+    if not plan_path.is_file():
+        raise CliError(f"Plan file not found: {plan_path}")
+    plan = load_plan(plan_path)
+    plan_root = plan_path.resolve().parent
+    project_path = Path(plan.project)
+    if not project_path.is_absolute():
+        project_path = plan_root / project_path
+    project_base = load_project(project_path)
+    strict_lock = bool(getattr(args, "strict_lock", False) or plan.strict_lock)
+    if getattr(args, "output_dir", None) is not None:
+        output_dir = Path(args.output_dir)
+    elif plan.output_dir is not None:
+        output_dir = Path(_plan_relative(plan_root, plan.output_dir))
+    else:
+        output_dir = Path(_plan_relative(project_base.root, project_base.runtime.output_dir))
+    ledger = ExperimentLedger(output_dir)
+    expanded = expand_plan_experiments(plan)
+    expanded_infos: list[dict[str, Any]] = []
+    for experiment in expanded:
+        project = _plan_experiment_project(project_base, experiment, plan_root)
+        metadata = _plan_experiment_metadata(plan, experiment)
+        digest = _plan_config_digest(
+            plan=plan,
+            project_path=project_path,
+            project=project,
+            metadata=metadata,
+        )
+        expanded_infos.append(
+            {
+                "experiment": experiment,
+                "project": project,
+                "metadata": metadata,
+                "digest": digest,
+            }
+        )
+    canonical_by_digest: dict[str, dict[str, Any]] = {}
+    alias_of: dict[str, str] = {}
+    run_by_experiment: dict[str, str] = {}
+    info_by_experiment: dict[str, dict[str, Any]] = {}
+    for info in expanded_infos:
+        experiment = info["experiment"]
+        info_by_experiment[experiment.experiment_id] = info
+        digest = info["digest"]
+        existing = canonical_by_digest.get(digest)
+        if existing is None:
+            canonical_by_digest[digest] = info
+            run_by_experiment[experiment.experiment_id] = experiment.run_id
+            continue
+        existing_exp = existing["experiment"]
+        if (
+            experiment.spec.run_id is not None
+            and existing_exp.run_id != experiment.run_id
+        ):
+            raise CliError(
+                f"Experiments {existing_exp.experiment_id!r} and "
+                f"{experiment.experiment_id!r} resolve to the same configuration "
+                f"but declare different run_ids ({existing_exp.run_id!r} vs "
+                f"{experiment.run_id!r})"
+            )
+        alias_of[experiment.experiment_id] = existing_exp.experiment_id
+        run_by_experiment[experiment.experiment_id] = existing_exp.run_id
+    for info in canonical_by_digest.values():
+        seeds = list(info["project"].runtime.seeds)
+        if len(seeds) != 1:
+            raise CliError(
+                f"Experiment {info['experiment'].experiment_id!r} resolved seeds "
+                f"{seeds}; plans require exactly one seed per experiment"
+            )
+    registry_cache: dict[tuple[Any, ...], Any] = {}
+    target_cache: dict[tuple[Any, ...], Any] = {}
+    context: dict[str, Any] = {}
+    canonical_results: dict[str, dict[str, Any]] = {}
+    experiment_records: dict[str, dict[str, Any]] = {}
+    stage_order = _plan_stage_order(plan)
+    stage_reports: dict[str, dict[str, Any]] = {}
+    stage_reports_ordered: list[dict[str, Any]] = []
+    bootstrap_resamples = getattr(args, "bootstrap_resamples", 2000)
+    bootstrap_seed = getattr(args, "bootstrap_seed", 42)
+    rerun_failed = bool(getattr(args, "rerun_failed", False))
+    family_cache: dict[str, dict[str, Any]] = {}
+
+    def family_for_name(family: str) -> dict[str, Any]:
+        if family not in family_cache:
+            family_cache[family] = _plan_family_payload(
+                plan=plan,
+                family=family,
+                run_by_experiment=run_by_experiment,
+                ledger=ledger,
+                context=context,
+                strict_lock=strict_lock,
+                bootstrap_resamples=bootstrap_resamples,
+                bootstrap_seed=bootstrap_seed,
+            )
+        return family_cache[family]
+
+    def family_is_ready(family: str) -> bool:
+        contrasts = _plan_family_contrasts(plan, family)
+        for _, contrast in contrasts:
+            for experiment_id in (contrast.baseline, contrast.candidate):
+                run_id = run_by_experiment.get(experiment_id)
+                if run_id is None or not ledger.exists(run_id):
+                    return False
+        return True
+
+    for stage_id in stage_order:
+        stage = plan.stages[stage_id]
+        stage_record: dict[str, Any] = {
+            "stage_id": stage_id,
+            "claim_scope": stage.claim_scope,
+            "confirmatory_allowed": stage.resolved_confirmatory_allowed(),
+            "status": stage.status,
+            "depends_on": list(stage.depends_on),
+            "family_id": stage.family_id or plan.family_id or plan.plan_id,
+            "tags": list(stage.tags),
+            "state": None,
+            "reason": stage.reason,
+            "experiments": [],
+            "gates": [],
+        }
+        stage_experiments = [
+            info for info in expanded_infos if info["experiment"].stage_id == stage_id
+        ]
+        if stage.status == "blocked":
+            stage_record["state"] = "blocked"
+            stage_record["reason"] = stage.reason or "stage declared blocked"
+            for info in stage_experiments:
+                exp = info["experiment"]
+                experiment_records[exp.experiment_id] = {
+                    "experiment_id": exp.experiment_id,
+                    "base_id": exp.base_id,
+                    "stage_id": exp.stage_id,
+                    "run_id": run_by_experiment[exp.experiment_id],
+                    "action": "skipped",
+                    "config_digest": info["digest"],
+                    "metadata": info["metadata"],
+                }
+                stage_record["experiments"].append(experiment_records[exp.experiment_id])
+            stage_reports[stage_id] = stage_record
+            stage_reports_ordered.append(stage_record)
+            continue
+        if stage.status == "external":
+            stage_record["state"] = "external"
+            stage_record["reason"] = stage.reason or "external protocol boundary"
+            for info in stage_experiments:
+                exp = info["experiment"]
+                experiment_records[exp.experiment_id] = {
+                    "experiment_id": exp.experiment_id,
+                    "base_id": exp.base_id,
+                    "stage_id": exp.stage_id,
+                    "run_id": run_by_experiment[exp.experiment_id],
+                    "action": "skipped",
+                    "config_digest": info["digest"],
+                    "metadata": info["metadata"],
+                }
+                stage_record["experiments"].append(experiment_records[exp.experiment_id])
+            stage_reports[stage_id] = stage_record
+            stage_reports_ordered.append(stage_record)
+            continue
+        blocked_dependencies = [
+            (dependency, stage_reports[dependency]["state"])
+            for dependency in stage.depends_on
+            if stage_reports[dependency]["state"] != "passed"
+        ]
+        if blocked_dependencies:
+            stage_record["state"] = "blocked"
+            stage_record["reason"] = "blocked by dependency stage(s): " + ", ".join(
+                f"{dependency}={state}"
+                for dependency, state in blocked_dependencies
+            )
+            for info in stage_experiments:
+                exp = info["experiment"]
+                experiment_records[exp.experiment_id] = {
+                    "experiment_id": exp.experiment_id,
+                    "base_id": exp.base_id,
+                    "stage_id": exp.stage_id,
+                    "run_id": run_by_experiment[exp.experiment_id],
+                    "action": "skipped",
+                    "config_digest": info["digest"],
+                    "metadata": info["metadata"],
+                }
+                stage_record["experiments"].append(experiment_records[exp.experiment_id])
+            stage_reports[stage_id] = stage_record
+            stage_reports_ordered.append(stage_record)
+            continue
+        for info in stage_experiments:
+            experiment = info["experiment"]
+            alias_target = alias_of.get(experiment.experiment_id)
+            if alias_target is not None:
+                canonical_record = experiment_records[alias_target]
+                record = {
+                    **canonical_record,
+                    "experiment_id": experiment.experiment_id,
+                    "base_id": experiment.base_id,
+                    "action": "deduplicated",
+                    "alias_of": alias_target,
+                    "config_digest": info["digest"],
+                    "metadata": info["metadata"],
+                }
+                experiment_records[experiment.experiment_id] = record
+                stage_record["experiments"].append(record)
+                continue
+            canonical = canonical_by_digest[info["digest"]]["experiment"]
+            if canonical.experiment_id in canonical_results:
+                record = dict(canonical_results[canonical.experiment_id])
+                record["experiment_id"] = experiment.experiment_id
+                record["base_id"] = experiment.base_id
+                record["action"] = "reused"
+                experiment_records[experiment.experiment_id] = record
+                stage_record["experiments"].append(record)
+                continue
+            record = _run_plan_experiment(
+                plan=plan,
+                plan_root=plan_root,
+                project_path=project_path,
+                project=info["project"],
+                experiment=canonical,
+                metadata=info["metadata"],
+                config_digest=info["digest"],
+                ledger=ledger,
+                registry_cache=registry_cache,
+                target_cache=target_cache,
+                context=context,
+                rerun_failed=rerun_failed,
+                strict_lock=strict_lock,
+            )
+            canonical_results[canonical.experiment_id] = record
+            experiment_records[canonical.experiment_id] = record
+            stage_record["experiments"].append(record)
+        gate_results: list[dict[str, Any]] = []
+        for gate in stage.gates:
+            contrast = plan.contrasts.get(gate.contrast)
+            if contrast is None:
+                gate_results.append(
+                    {
+                        "id": gate.id or f"{gate.contrast}:{gate.metric}",
+                        "contrast": gate.contrast,
+                        "metric": gate.metric,
+                        "stage_id": stage_id,
+                        "passed": False,
+                        "reasons": ["gate references an unknown contrast"],
+                        "conditions": [],
+                    }
+                )
+                continue
+            if not family_is_ready(contrast.family):
+                gate_results.append(
+                    {
+                        "id": gate.id or f"{gate.contrast}:{gate.metric}",
+                        "contrast": gate.contrast,
+                        "metric": gate.metric,
+                        "stage_id": stage_id,
+                        "passed": False,
+                        "reasons": [
+                            f"contrast family {contrast.family!r} runs are not all persisted yet"
+                        ],
+                        "conditions": [],
+                    }
+                )
+                continue
+            payload = family_for_name(contrast.family)
+            gate_results.append(
+                _plan_gate_result(
+                    gate,
+                    stage_id=stage_id,
+                    family_payload=payload,
+                )
+            )
+        if stage.gates and any(not item["passed"] for item in gate_results):
+            stage_record["state"] = "gated"
+            stage_record["reason"] = "gate failed: " + ", ".join(
+                item["id"] for item in gate_results if not item["passed"]
+            )
+        else:
+            stage_record["state"] = "passed"
+        stage_record["gates"] = gate_results
+        stage_reports[stage_id] = stage_record
+        stage_reports_ordered.append(stage_record)
+
+    families_payload: dict[str, Any] = {}
+    if plan.contrasts:
+        family_names: list[str] = []
+        for contrast in plan.contrasts.values():
+            if contrast.family not in family_names:
+                family_names.append(contrast.family)
+        for family in family_names:
+            families_payload[family] = family_for_name(family)
+
+    run_references: dict[str, dict[str, list[str]]] = {}
+    for record in experiment_records.values():
+        run_id = record["run_id"]
+        entry = run_references.setdefault(
+            run_id,
+            {"stages": [], "experiments": []},
+        )
+        stage_id = record["stage_id"]
+        if stage_id not in entry["stages"]:
+            entry["stages"].append(stage_id)
+        exp_id = record["experiment_id"]
+        if exp_id not in entry["experiments"]:
+            entry["experiments"].append(exp_id)
+    gated = any(
+        stage_record["state"] == "gated"
+        for stage_record in stage_reports_ordered
+    )
+    report = {
+        "schema_version": "1.0.0",
+        "plan_id": plan.plan_id,
+        "plan_path": str(plan_path.resolve()),
+        "project": str(project_path.resolve()),
+        "output_dir": str(ledger.root.resolve()),
+        "claim_scope_default": None,
+        "stages": stage_reports_ordered,
+        "experiments": [
+            experiment_records[info["experiment"].experiment_id]
+            for info in expanded_infos
+            if info["experiment"].experiment_id in experiment_records
+        ],
+        "runs": run_references,
+        "families": families_payload,
+        "summary": {
+            "stage_count": len(stage_reports_ordered),
+            "passed_stages": sum(
+                1 for item in stage_reports_ordered if item["state"] == "passed"
+            ),
+            "gated_stages": sum(
+                1 for item in stage_reports_ordered if item["state"] == "gated"
+            ),
+            "blocked_stages": sum(
+                1 for item in stage_reports_ordered if item["state"] == "blocked"
+            ),
+            "external_stages": sum(
+                1 for item in stage_reports_ordered if item["state"] == "external"
+            ),
+            "executed_experiments": sum(
+                1 for item in experiment_records.values() if item["action"] == "executed"
+            ),
+            "reused_experiments": sum(
+                1 for item in experiment_records.values() if item["action"] == "reused"
+            ),
+            "deduplicated_experiments": sum(
+                1 for item in experiment_records.values() if item["action"] == "deduplicated"
+            ),
+            "gates_passed": sum(
+                1
+                for item in stage_reports_ordered
+                for gate in item["gates"]
+                if gate["passed"]
+            ),
+            "gates_failed": sum(
+                1
+                for item in stage_reports_ordered
+                for gate in item["gates"]
+                if not gate["passed"]
+            ),
+            "families": len(families_payload),
+        },
+    }
+    report_path = ledger.root.parent / "plans" / plan.plan_id / "report.json"
+    _write_output_file(
+        report_path,
+        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
+    payload = {
+        "status": "gated" if gated else "ok",
+        "command": "plan",
+        "plan_id": plan.plan_id,
+        "report_path": str(report_path),
+        "report": report,
+    }
+    _emit(payload, output_path=getattr(args, "output", None))
+    return 1 if gated else 0
+
+
+def _cmd_prune(args: argparse.Namespace) -> int:
+    _apply_common_project_context(args)
+    ledger = ExperimentLedger(Path(args.output_dir))
+    results = ledger.prune(
+        list(args.run_ids),
+        only_failed=bool(getattr(args, "failed_only", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    payload = {
+        "status": "ok",
+        "command": "prune",
+        "pruned": results,
+    }
+    _emit(payload, output_path=getattr(args, "output", None))
     return 0
 
 
@@ -1487,12 +2779,17 @@ def _cmd_components(args: argparse.Namespace) -> int:
 def _add_common_output(
     parser: argparse.ArgumentParser,
     *,
-    default: str | None = DEFAULT_OUTPUT_DIR,
+    default: str | None = None,
 ) -> None:
     parser.add_argument(
         "--output-dir",
         default=default,
         help="Directory containing per-run experiment folders.",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Also write the JSON response to this file path.",
     )
 
 
@@ -1577,6 +2874,11 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--resource-base-dir", default=None)
     run_parser.add_argument("--summary-only", action="store_true")
     run_parser.add_argument("--allow-metric-errors", action="store_true")
+    run_parser.add_argument(
+        "--rerun-failed",
+        action="store_true",
+        help="Replace an existing failed/corrupt run with the same --run-id before running.",
+    )
     _add_common_output(run_parser, default=None)
     _add_slurm_options(run_parser)
     run_parser.set_defaults(handler=_cmd_run)
@@ -1585,7 +2887,8 @@ def _build_parser() -> argparse.ArgumentParser:
     reeval_parser.add_argument("run_id")
     reeval_parser.add_argument("--plugin", default=None)
     reeval_parser.add_argument("--script", default=None)
-    reeval_parser.add_argument("--mode", default="e2e")
+    reeval_parser.add_argument("--project", default=None)
+    reeval_parser.add_argument("--mode", default=None)
     reeval_parser.add_argument(
         "--evaluator",
         action="append",
@@ -1611,15 +2914,31 @@ def _build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("run_ids", nargs="+")
     compare_parser.add_argument("--strict-lock", action="store_true")
     compare_parser.add_argument("--script", default=None)
+    compare_parser.add_argument("--project", default=None)
     compare_parser.add_argument("--config", default=None)
     compare_parser.add_argument("--aggregator", default=None)
     compare_parser.add_argument("--aggregator-version", default=None)
+    compare_parser.add_argument("--family", default=None)
+    compare_parser.add_argument(
+        "--correction",
+        choices=("holm", "bh", "none"),
+        default="holm",
+    )
+    compare_parser.add_argument(
+        "--contrast",
+        action="append",
+        default=None,
+        help="Contrast as baseline:candidate or id=baseline:candidate (repeatable).",
+    )
+    compare_parser.add_argument("--bootstrap-resamples", type=int, default=2000)
+    compare_parser.add_argument("--bootstrap-seed", type=int, default=42)
     _add_common_output(compare_parser)
     compare_parser.set_defaults(handler=_cmd_compare)
 
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("run_id")
     verify_parser.add_argument("--script", default=None)
+    verify_parser.add_argument("--project", default=None)
     verify_parser.add_argument("--config", default=None)
     verify_parser.add_argument("--resource-base-dir", default=None)
     verify_parser.add_argument("--strict-lock", action="store_true")
@@ -1628,6 +2947,24 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--allow-missing-integrity", action="store_true")
     _add_common_output(verify_parser)
     verify_parser.set_defaults(handler=_cmd_verify)
+
+    plan_parser = subparsers.add_parser("plan")
+    plan_parser.add_argument("plan")
+    plan_parser.add_argument("--output-dir", default=None)
+    plan_parser.add_argument("--output", default=None)
+    plan_parser.add_argument("--rerun-failed", action="store_true")
+    plan_parser.add_argument("--strict-lock", action="store_true")
+    plan_parser.add_argument("--bootstrap-resamples", type=int, default=2000)
+    plan_parser.add_argument("--bootstrap-seed", type=int, default=42)
+    plan_parser.set_defaults(handler=_cmd_plan)
+
+    prune_parser = subparsers.add_parser("prune")
+    prune_parser.add_argument("run_ids", nargs="+")
+    prune_parser.add_argument("--project", default=None)
+    prune_parser.add_argument("--failed-only", action="store_true")
+    prune_parser.add_argument("--dry-run", action="store_true")
+    _add_common_output(prune_parser)
+    prune_parser.set_defaults(handler=_cmd_prune)
 
     validate_parser = subparsers.add_parser("validate")
     validate_parser.add_argument("--benchmark", required=True)
@@ -1666,12 +3003,18 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _JSON_STDOUT
     parser = _build_parser()
     try:
         args = parser.parse_args(list(argv) if argv is not None else None)
     except SystemExit as exc:
         code = exc.code
         return code if isinstance(code, int) else (0 if code is None else 1)
+    real_stdout = sys.stdout
+    previous_json_stdout = _JSON_STDOUT
+    _JSON_STDOUT = real_stdout
+    # Component factories and targets may print diagnostics; keep stdout for JSON.
+    sys.stdout = sys.stderr
     try:
         return int(args.handler(args))
     except CliError as exc:
@@ -1683,6 +3026,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - CLI fail-closed on orchestration errors
         _emit_error(str(exc), error_type=type(exc).__name__)
         return 1
+    finally:
+        sys.stdout = real_stdout
+        _JSON_STDOUT = previous_json_stdout
 
 
 if __name__ == "__main__":

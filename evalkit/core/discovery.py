@@ -16,6 +16,7 @@ from .registry import (
     ComponentRegistry,
     default_registry,
 )
+from .targets import register_builtin_target_test
 
 
 def _component_from_object(value: Any) -> ComponentRecord | None:
@@ -89,12 +90,15 @@ def collect_components(source: Any) -> list[ComponentRecord]:
 def register_components(
     registry: ComponentRegistry | None = None,
     *sources: Any,
+    include_builtin: bool = True,
 ) -> list[ComponentRecord]:
     """Collect and register decorated components in bulk.
 
     If the first argument is a registry instance it is used as the target;
     otherwise all arguments are treated as component sources and registered in
-    the default registry.
+    the default registry. By default the built-in ``target_predict`` test is
+    registered as well and returned in the complete ``ComponentRecord`` list;
+    pass ``include_builtin=False`` to omit it.
     """
     if isinstance(registry, ComponentRegistry):
         active = registry
@@ -103,16 +107,38 @@ def register_components(
         active = default_registry
         originals = (registry, *sources)
     registered: list[ComponentRecord] = []
+    seen: set[tuple[str, str, str]] = set()
+    if include_builtin:
+        builtin_ref = register_builtin_target_test(active)
+        builtin_record = active.resolve_ref(
+            builtin_ref,
+            kind="test",
+            strict_lock=False,
+        )
+        key = (
+            builtin_record.kind,
+            builtin_record.ref.artifact_id,
+            builtin_record.ref.version,
+        )
+        registered.append(builtin_record)
+        seen.add(key)
     for source in originals:
         for record in collect_components(source):
-            registered.append(
-                active.register(
-                    record.kind,
-                    record.ref,
-                    record.target,
-                    metadata=dict(record.metadata),
-                )
+            registered_record = active.register(
+                record.kind,
+                record.ref,
+                record.target,
+                metadata=dict(record.metadata),
             )
+            key = (
+                registered_record.kind,
+                registered_record.ref.artifact_id,
+                registered_record.ref.version,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            registered.append(registered_record)
     return registered
 
 

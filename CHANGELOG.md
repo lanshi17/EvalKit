@@ -4,6 +4,60 @@ All notable changes to `evalkit-core` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.3] - 2026-12-22
+
+### Added
+
+- Sample-level paired comparison primitives: `paired_t_test`, deterministic
+  `paired_bootstrap`, `holm`, `benjamini_hochberg`, `adjust_p_values`, and
+  `compare_family`. `compare` now validates shared sample fingerprints
+  fail-closed, reports missing pairs and dataset digest consistency, adds
+  two-sided p-values/CI/bootstrap statistics to `paired`, and accepts
+  `family`/`contrasts`/`correction`/`metrics`/bootstrap options that output
+  raw, Holm, and BH adjusted p-values (`ComparisonResult.family`).
+- Multi-experiment `plan`/suite models and loader (`PlanSpec`, `StageSpec`,
+  `ExperimentSpec`, `ContrastSpec`, `GateSpec`, `load_plan`,
+  `expand_plan_experiments`, `validate_plan_references`) plus the
+  `evalkit plan PLAN.yaml` command: stage dependencies/gates, multi-arm matrix
+  expansion and config deduplication, exploratory/confirmatory claim scope
+  separation, blocked/external stages, shared-baseline reuse validation, and
+  a persisted coupled plan report. Plans reuse resolved target instances
+  in-process when `reuse_targets` is enabled.
+- `RunManifest` experiment metadata fields: optional `stage_id`,
+  `experiment_id`, `family_id`, `claim_scope` (`exploratory`,
+  `development_reuse`, `confirmatory`), `confirmatory_allowed` (default false,
+  requires `claim_scope="confirmatory"`), and `tags`; accepted by `eval_run`
+  and `run_benchmark` and preserved by `re_eval`.
+- Failed-run lifecycle: `ExperimentLedger.run_health`, `ExperimentLedger.prune`
+  (`only_failed`/`dry_run`), `eval_run(..., rerun_failed=True)`,
+  `run_benchmark(..., rerun_failed=True)`, CLI `evalkit prune` and
+  `evalkit run --rerun-failed`; same-`run_id` manifest conflicts now report
+  differing fields, existing run state, and remediation commands.
+- CLI `--output FILE` writes the JSON response atomically in addition to
+  stdout for run/compare/verify/re-eval/prune/plan; CLI stdout is reserved for
+  JSON and component/target stdout diagnostics are redirected to stderr.
+- `evalkit verify`, `compare`, and `re-eval` accept `--project` to reuse the
+  project's script/plugin/output directory (plus scoring defaults for
+  compare/re-eval); `evalkit compare` adds `--family`, `--correction`,
+  `--contrast`, `--bootstrap-resamples`, and `--bootstrap-seed`.
+
+### Changed
+
+- `eval_run(..., target=...)` now auto-resolves decorated `@target` builders,
+  `ComponentRecord`, and target `ArtifactRef` inputs into runtime target
+  instances and records their locked `target` ref; mismatched `target_ref`,
+  wrong component kinds, and invalid built-in `target_predict` targets fail
+  before the run with `SchemaError` instead of per-sample dirty executions.
+  Runtime target instances/callables keep the legacy passthrough contract.
+- `register_components(registry, *sources, include_builtin=True)` registers the
+  built-in `target_predict` test by default and returns the complete
+  `ComponentRecord` list including it; `include_builtin=False` opts out.
+  Generated project plugin templates now rely on this unified return.
+- `ComparisonResult.as_dict()` includes `family` (null when no family was
+  requested); existing metric/CI fields are unchanged.
+- `RunManifest` persists the new experiment metadata with default values so
+  older manifests load unchanged (`schema_version` stays `1.0.0`).
+
 ## [1.2.2] - 2026-12-22
 
 ### Added
