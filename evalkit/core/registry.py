@@ -20,8 +20,22 @@ from .errors import (
 )
 from .hashing import sha256_callable
 
-ComponentKind = Literal["dataset", "test", "metric", "evaluator", "aggregator"]
-COMPONENT_KINDS: tuple[str, ...] = ("dataset", "test", "metric", "evaluator", "aggregator")
+ComponentKind = Literal[
+    "dataset",
+    "test",
+    "metric",
+    "evaluator",
+    "aggregator",
+    "target",
+]
+COMPONENT_KINDS: tuple[str, ...] = (
+    "dataset",
+    "test",
+    "metric",
+    "evaluator",
+    "aggregator",
+    "target",
+)
 ENTRYPOINT_GROUP = "evalkit.components"
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _ARTIFACT_ID_RE = re.compile(r"^[a-z0-9_.-]+$")

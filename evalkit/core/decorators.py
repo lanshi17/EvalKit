@@ -159,8 +159,29 @@ def aggregator(
     return decorator
 
 
+def target(
+    artifact_id: str,
+    version: str = "1.0.0",
+    *,
+    config: Any = None,
+    registry: ComponentRegistry | None = None,
+) -> Callable[[F], F]:
+    """Register a target adapter factory as a locked component.
+
+    The decorated callable is invoked with the CLI/run config (when its
+    signature accepts it) to construct the runtime target object passed to
+    tests. The factory source and optional config are covered by the
+    ArtifactRef digest.
+    """
+
+    def decorator(func: F) -> F:
+        return _apply("target", func, artifact_id, version, registry, {}, config=config)
+
+    return decorator
+
+
 # Let test modules import the `test` decorator without pytest collecting it.
 setattr(test, "__test__", False)
 
 
-__all__ = ["aggregator", "dataset", "evaluator", "metric", "test"]
+__all__ = ["aggregator", "dataset", "evaluator", "metric", "target", "test"]

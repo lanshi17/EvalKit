@@ -138,6 +138,7 @@ class RunManifest(_FrozenStrictModel):
     dataset: ArtifactRef
     dataset_content_digest: str | None = None
     test: ArtifactRef
+    target: ArtifactRef | None = None
     evaluators: list[ArtifactRef]
     metrics: list[ArtifactRef]
     target_fingerprint: str

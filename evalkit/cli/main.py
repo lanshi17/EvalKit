@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import os
 import runpy
@@ -20,9 +19,11 @@ from evalkit.core import (
     ExperimentLedger,
     LocalRunner,
     MultiprocessingRunner,
+    call_target_builder,
     eval_run,
     load_benchmark,
     re_eval,
+    resolve_target,
     run_benchmark,
 )
 from evalkit.core.errors import EvalKitError
@@ -279,32 +280,102 @@ def _target_from_namespace(
         return namespace["TARGET"]
     builder = namespace.get("build_target") or namespace.get("make_target")
     if callable(builder):
-        try:
-            parameters = list(inspect.signature(builder).parameters.values())
-        except (TypeError, ValueError):
-            return builder()
-        accepts_positional = any(
-            parameter.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            )
-            for parameter in parameters
-        )
-        if accepts_positional:
-            return builder(config)
-        accepts_config_kw = any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            or (
-                parameter.kind == inspect.Parameter.KEYWORD_ONLY
-                and parameter.name == "config"
-            )
-            for parameter in parameters
-        )
-        if accepts_config_kw:
-            return builder(config=config)
-        return builder()
+        return call_target_builder(builder, config)
     return None
+
+
+def _select_target_record(
+    args: argparse.Namespace,
+    registry: ComponentRegistry,
+    script_components: set[tuple[str, str, str]],
+) -> ComponentRecord | None:
+    explicit = getattr(args, "target", None)
+    version = getattr(args, "target_version", None)
+    if explicit is not None:
+        return _resolve_named_record(registry, explicit, "target", version)
+    plugin = getattr(args, "plugin", None)
+    candidates = _candidate_records(
+        registry,
+        "target",
+        plugin=plugin,
+        version=version,
+        script_components=script_components,
+    )
+    if plugin is None and script_components:
+        script_candidates = _candidate_records(
+            registry,
+            "target",
+            version=version,
+            script_components=script_components,
+            script_only=True,
+        )
+        if script_candidates:
+            candidates = script_candidates
+    if len(candidates) == 1:
+        record = candidates[0]
+        return _resolve_named_record(
+            registry,
+            record.ref.artifact_id,
+            "target",
+            record.ref.version,
+        )
+    if not candidates:
+        return None
+    available = sorted(record.ref.artifact_id for record in candidates)
+    raise CliError(
+        f"Ambiguous target component; pass --target. Available: {available}"
+    )
+
+
+def _resolve_cli_target(
+    args: argparse.Namespace,
+    registry: ComponentRegistry,
+    namespace: Mapping[str, Any],
+    script_components: set[tuple[str, str, str]],
+    config: Mapping[str, Any] | None,
+) -> tuple[Any, ArtifactRef | None]:
+    target_name = getattr(args, "target", None)
+    target_version = getattr(args, "target_version", None)
+    plugin = getattr(args, "plugin", None)
+    if target_name is not None:
+        record = _select_target_record(args, registry, script_components)
+        if record is None:
+            raise CliError(f"No target component found: {target_name!r}")
+        target, resolved = resolve_target(
+            record,
+            registry=registry,
+            strict_lock=bool(getattr(args, "strict_lock", False)),
+            config=config,
+        )
+        return target, resolved.ref
+    if plugin is None and target_version is None:
+        legacy = _target_from_namespace(namespace, config)
+        if legacy is not None:
+            return legacy, None
+    record = _select_target_record(args, registry, script_components)
+    if record is not None:
+        target, resolved = resolve_target(
+            record,
+            registry=registry,
+            strict_lock=bool(getattr(args, "strict_lock", False)),
+            config=config,
+        )
+        return target, resolved.ref
+    if plugin is not None or target_version is not None:
+        if plugin is not None:
+            legacy = _target_from_namespace(namespace, config)
+            if legacy is not None:
+                return legacy, None
+        raise CliError(
+            "No target component found"
+            + (f" for plugin {plugin!r}" if plugin else "")
+            + (f" at version {target_version!r}" if target_version else "")
+        )
+    if target_version is None:
+        legacy = _target_from_namespace(namespace, config)
+        if legacy is not None:
+            return legacy, None
+    return None, None
 
 
 def _metric_error_count(
@@ -450,13 +521,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         runner, slurm_info = _build_runner(args)
         judge_config = _parse_json_object(args.judge_config, "judge-config")
-        target = _target_from_namespace(namespace, config)
         aggregator_record = _select_aggregator(args, registry)
         aggregator_value = (
             aggregator_record.ref if aggregator_record is not None else None
         )
         if getattr(args, "benchmark", None) is not None:
             spec = load_benchmark(args.benchmark)
+            if spec.target is not None:
+                if (
+                    getattr(args, "target", None) is not None
+                    or getattr(args, "target_version", None) is not None
+                ):
+                    raise CliError(
+                        "Benchmark declares a locked target; --target/"
+                        "--target-version cannot override it"
+                    )
+                target, target_ref = None, None
+            else:
+                target, target_ref = _resolve_cli_target(
+                    args,
+                    registry,
+                    namespace,
+                    script_components,
+                    config,
+                )
             explicit_seeds = _explicit_seeds(args)
             effective_seeds = (
                 explicit_seeds if explicit_seeds is not None else list(spec.seeds)
@@ -464,6 +552,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             result = run_benchmark(
                 spec,
                 target=target,
+                target_ref=target_ref,
+                target_config=config,
                 seeds=effective_seeds,
                 runner=runner,
                 ledger=ledger,
@@ -471,6 +561,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 run_id=args.run_id,
                 judge_config=judge_config,
                 target_fingerprint=args.target_fingerprint,
+                timeout_s=getattr(args, "timeout_s", None),
                 aggregator=aggregator_value,
             )
         else:
@@ -499,11 +590,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 mode=domain_mode,
                 script_components=script_components,
             )
+            target, target_ref = _resolve_cli_target(
+                args,
+                registry,
+                namespace,
+                script_components,
+                config,
+            )
             result = eval_run(
                 dataset=dataset_record.ref,
                 test=test_record.ref,
                 evaluator=evaluator_record.ref,
                 target=target,
+                target_ref=target_ref,
                 seeds=seeds,
                 benchmark_id=args.benchmark_id,
                 runner=runner,
@@ -513,6 +612,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 run_id=args.run_id,
                 judge_config=judge_config,
                 target_fingerprint=args.target_fingerprint,
+                timeout_s=getattr(args, "timeout_s", None),
                 aggregator=aggregator_value,
             )
     finally:
@@ -887,11 +987,19 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     run_parser.add_argument("--concurrency", type=int, default=1)
+    run_parser.add_argument(
+        "--timeout-s",
+        type=float,
+        default=None,
+        help="Per-sample execution timeout in seconds.",
+    )
     run_parser.add_argument("--strict-lock", action="store_true")
     run_parser.add_argument("--run-id", default=None)
     run_parser.add_argument("--benchmark-id", default="cli")
     run_parser.add_argument("--dataset", default=None)
     run_parser.add_argument("--dataset-version", default=None)
+    run_parser.add_argument("--target", default=None)
+    run_parser.add_argument("--target-version", default=None)
     run_parser.add_argument("--test", default=None)
     run_parser.add_argument("--test-version", default=None)
     run_parser.add_argument("--evaluator", default=None)
@@ -947,6 +1055,7 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("run_id")
     verify_parser.add_argument("--script", default=None)
     verify_parser.add_argument("--config", default=None)
+    verify_parser.add_argument("--strict-lock", action="store_true")
     verify_parser.add_argument("--allow-unresolved", action="store_true")
     verify_parser.add_argument("--allow-metric-errors", action="store_true")
     verify_parser.add_argument("--allow-missing-integrity", action="store_true")

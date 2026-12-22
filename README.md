@@ -2,7 +2,7 @@
 
 **Reproducible AI evaluation without coupling your core framework to domain logic.**
 
-EvalKit is a lightweight, plugin-based evaluation toolkit for teams that need trustworthy experiments across projects. It locks every run's data, test, evaluator, and metric identities with SemVer + SHA-256, persists an auditable ledger, and lets you re-score cached predictions without paying for inference twice.
+EvalKit is a lightweight, plugin-based evaluation toolkit for teams that need trustworthy experiments across projects. It locks every run's data, test, target, evaluator, and metric identities with SemVer + SHA-256, persists an auditable ledger, and lets you re-score cached predictions without paying for inference twice.
 
 ## Why EvalKit
 
@@ -40,9 +40,9 @@ python3 -m venv --system-site-packages .venv
 # Run a RAG QA or IE experiment (script provides dataset + target)
 .venv/bin/evalkit run --plugin rag_qa --script my_experiment.py --mode e2e --seeds 42 2026
 
-# Run a locked declarative benchmark (YAML/JSON component refs);
-# set target_fingerprint in the spec or pass --target-fingerprint to lock the cache target.
-.venv/bin/evalkit run --benchmark bench.yaml --script my_experiment.py
+# Run a locked declarative benchmark (YAML/JSON component refs, optionally with target ref);
+# component/target plugins can run without --script.
+.venv/bin/evalkit run --benchmark bench.yaml --plugin my_project --strict-lock
 
 # Inspect a Slurm job script without submitting it
 .venv/bin/evalkit run --plugin rag_qa --script my_experiment.py --mode e2e --slurm --dry-run
@@ -70,7 +70,7 @@ All commands write runs under `.evalkit/runs` by default (`--output-dir` to over
 
 ## Status
 
-V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3), and CI/release automation (TASK-011): **72 tests passing** across PR-1 to PR-5, V1 completion, V1.1 hardening, V1.2 integrity/seed, and CI governance suites. GitHub Actions CI/release workflows are configured (type/lint tooling remains unconfigured). Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
+V1.0 baseline plus completion contracts (TASK-008), V1.1 fail-closed hardening (TASK-009), V1.1.1 integrity/seed fixes (TASK-010, `evalkit-core` 1.0.3), CI/release automation (TASK-011), and locked target component plugins plus CLI timeout verification (TASK-012, `evalkit-core` 1.0.5): **77 tests passing** across PR-1 to PR-5, V1 completion, V1.1 hardening, V1.2 integrity/seed, CI governance, and target plugin suites. GitHub Actions CI/release workflows are configured (type/lint tooling remains unconfigured). Known non-blocking note: Python 3.14 emits two `fork()` `DeprecationWarning`s in the PR-2 multiprocessing test.
 
 ## CI & Release
 

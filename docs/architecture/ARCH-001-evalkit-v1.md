@@ -143,6 +143,7 @@ class RunManifest(BaseModel):
     dataset: ArtifactRef
     dataset_content_digest: str | None = None  # 样本内容规范摘要
     test: ArtifactRef
+    target: ArtifactRef | None = None  # 锁定的 target adapter 组件引用
     evaluators: list[ArtifactRef]
     metrics: list[ArtifactRef]
     target_fingerprint: str               # 被测模型/端点/权重 revision 摘要
@@ -160,12 +161,12 @@ class RunManifest(BaseModel):
 - 执行元数据：Test 返回的保留键 `usage`（`dict[str, float]`）从 prediction 弹出并写入 `ExecutionRecord.usage`；Runner 记录 `latency_ms`，并在 `EvaluationRecord` 中透传，供领域指标读取。
 - 统计区间：多 seed 对比在 `mean`/`std` 之上附加 95% 置信区间 `ci95_low`/`ci95_high`；多 run 使用 seed 均值与 t 分布临界值，单 run 使用样本分数，样本数不足 2 时为 `null`。
 - 数据集内容锁定：`RunManifest.dataset_content_digest` 覆盖排序后的样本 `sample_id`/`input`/`reference`/`metadata`；`ExecutionRecord.sample_fingerprint` 覆盖 `input`+`reference`。断点复用键包含 `sample_fingerprint`；`strict_lock=True` 的 `verify` 重算二者并拒绝缺失或不匹配。同一 `run_id` 下数据集内容变化会因 manifest identity 冲突 fail-closed。
-- 严格解析：`verify` 的 `strict_lock=True` 要求 manifest 中每个 dataset/test/evaluator/metric（以及 report 引用的 aggregator）都能在 registry 中解析并重算 digest；未解析默认失败，离线核验需显式 `allow_unresolved=True` 或 CLI `--allow-unresolved`。
+- 严格解析：`verify` 的 `strict_lock=True` 要求 manifest 中每个 dataset/test/target/evaluator/metric（以及 report 引用的 aggregator）都能在 registry 中解析并重算 digest；未解析默认失败，离线核验需显式 `allow_unresolved=True` 或 CLI `--allow-unresolved`。
 - 账本完整性：`strict_lock=True` 的 `verify` 要求 run 目录存在 `integrity.json` 且覆盖 `_RUN_FILES`；记录缺失、不可读、结构畸形或摘要不匹配一律抛 `DigestMismatchError`（缺失不再静默跳过）；仅显式 `allow_missing_integrity=True` / `--allow-missing-integrity` 允许对缺失/不可读（含 JSON 解析失败）降级告警并标记 `integrity_checked=false`，结构畸形与摘要不匹配不可豁免；非 strict 读取保持兼容。
 - 指标值约束：`MetricResult` 解析阶段按 `MetricSpec.value_range` 与非有限值约束校验，失败产生含 sample 与 metric 定位的 `SchemaError`，并作为样本级 metric error 隔离。
 - 指标错误门禁：`error` 状态 `MetricResult` 或 `error` 状态 `MetricReport` 默认使 CLI `run`/`re-eval` 返回非零退出码、`verify` 拒绝；显式 `--allow-metric-errors` / `allow_metric_errors=True` 放行。
 - 组件配置摘要：`sha256_callable(func, config=...)` 将规范 JSON 配置并入组件 digest；装饰器支持 `config=`（`@aggregator` 的 options 视为 config），注册/解析/校验都按 metadata 中的 config 重算，避免同源码不同配置共享 digest。
-- 目标指纹协议：`target` 可提供 `__evalkit_fingerprint__`（或既有 `fingerprint` 属性）或显式 `target_fingerprint`；不可确定性指纹化的对象（如依赖 `repr` 内存地址）默认抛 `SchemaError`。
+- 目标组件与指纹协议：`@target` 工厂注册为 `target` 组件，构造时接收可选 CLI/run config；`resolve_target` 返回 `(runtime target, ComponentRecord)`。声明式 Benchmark 可用锁定 `target: ArtifactRef`，使用组件时 `RunManifest.target` 记录该 ref；显式 `target_fingerprint` > `__evalkit_fingerprint__` / `fingerprint` > target ref digest > 可确定性对象摘要，不可确定性对象（如依赖 `repr` 内存地址）默认抛 `SchemaError`。legacy 脚本命名空间 `target`/`TARGET`/`build_target`/`make_target` 继续可用但 manifest target 为 `null`。
 - Seed 贯通：`RunManifest.seed` 在 LocalRunner/MultiprocessingRunner 执行时显式传入，并以 `(seed, sample_id)` 确定性派生 per-sample seed；签名含 `seed`/`sample_seed` 的 test 收到注入值，执行上下文暴露 `current_seed_context()`，内置 RAG/IE adapter 将 seed 透传给声明参数的 target；旧 `_dispatch`/test 签名保持兼容；运行摘要/CLI 以 `seed_consumed` 标记是否声明消费 seed（未消费为 `false`）。
 - `env_digest` 边界：`RunManifest.env_digest` 仅覆盖运行时环境（Python/平台/machine）；依赖版本、git commit、PDF/解析器/Prompt/schema/HPO 等资产摘要必须写入显式 metadata/字段，不能依赖 `env_digest`。
 
@@ -224,6 +225,10 @@ test:
   artifact_id: my_test
   version: 1.0.0
   digest: sha256:...
+target:
+  artifact_id: my_target_adapter
+  version: 1.0.0
+  digest: sha256:...
 evaluators:
   - {artifact_id: my_eval, version: 1.0.0, digest: sha256:...}
 metrics:
@@ -237,8 +242,8 @@ judge_config:
 ```
 
 - `load_benchmark` 接受 `.yaml`/`.yml`/`.json` 或映射；未知字段直接被 schema 拒绝。
-- `run_benchmark` 通过 Registry 以 strict lock 解析 refs 并调用 `eval_run`；`metrics` 非空时必须与 evaluator metadata 中声明的 metric refs 完全一致，否则抛 `SchemaError`。
-- CLI：`evalkit run --benchmark bench.yaml --script my_experiment.py`（`--script` 提供 dataset/target 或覆盖组件）。
+- `run_benchmark` 通过 Registry 以 strict lock 解析 refs（含可选 `target`）并构造 runtime target 后调用 `eval_run`；`metrics` 非空时必须与 evaluator metadata 中声明的 metric refs 完全一致，否则抛 `SchemaError`；声明 `target` 时不得再传入单独 `target`/`target_ref`。
+- CLI：`evalkit run --benchmark bench.yaml --script my_experiment.py`（`--script` 提供 dataset/target 或覆盖组件），或由 `evalkit.components` 插件提供 dataset/test/target/evaluator/metric 时直接 `evalkit run --benchmark bench.yaml --plugin my_project`。
 
 ### 4.2 Aggregator 与 Report
 
@@ -270,7 +275,7 @@ judge_config:
 - 多 seed 统计区间：`ComparisonResult` / `MetricComparison` 在 `mean`、`std`、`ok_count`、`skipped_count` 之外提供 `ci95_low`/`ci95_high`；t 分布 1..30 自由度使用精确查表，>30 使用 Cornish-Fisher 一阶近似。
 - Slurm 集群适配（runtime_slurm）：封装 `sbatch` / `squeue` / `scancel` 与 Job Array 状态机，业务插件不直接依赖 Slurm API。
 - Runner 超时语义：`LocalRunner` 使用 daemon 线程，超时只记录 `status="timeout"`，不保证取消后台线程副作用；需要硬超时/隔离时使用 `MultiprocessingRunner`。
-- CLI 脚本体验：`--script` 所在目录自动加入 `sys.path`；`--config`（JSON 文件或字符串）注入脚本 global `CONFIG`、环境变量 `EVALKIT_CLI_CONFIG`（canonical JSON）以及 `build_target(config)` 参数；`--summary-only` 省略逐样本 `metric_results`，保留 `metric_summary` 与 `report_path`。
+- CLI 脚本与 target 解析：`--script` 所在目录自动加入 `sys.path`；`--config`（JSON 文件或字符串）注入脚本 global `CONFIG`、环境变量 `EVALKIT_CLI_CONFIG`（canonical JSON）以及 `build_target(config)`/`@target` 工厂；`--plugin my_project` 可按前缀选择唯一 target 组件，`--target`/`--target-version` 可显式选择；Benchmark 的 `target` ref 优先于 CLI 覆盖；legacy 脚本命名空间 target 在未指定 plugin/显式 target 时保持兼容；`--timeout-s` 为逐样本执行设置超时并纳入 runtime config digest；`verify` 始终执行 strict lock 且接受显式 `--strict-lock`；`--summary-only` 省略逐样本 `metric_results`，保留 `metric_summary` 与 `report_path`。
 
 ## 6. Coding Agent 分阶段开发顺序与验收门禁
 

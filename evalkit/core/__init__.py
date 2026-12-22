@@ -18,7 +18,7 @@ from .contracts import (
     dataset_content_digest,
     sample_fingerprint,
 )
-from .decorators import aggregator, dataset, evaluator, metric, test
+from .decorators import aggregator, dataset, evaluator, metric, target, test
 from .errors import (
     ArtifactNotFoundError,
     DigestMismatchError,
@@ -50,9 +50,11 @@ from .runner import (
     MultiprocessingRunner,
     Runner,
     RunnerName,
+    call_target_builder,
     call_with_seed,
     current_seed_context,
     derive_sample_seed,
+    resolve_target,
     test_consumes_seed,
     target_consumes_seed,
 )
@@ -112,6 +114,7 @@ __all__ = [
     "VersionLockError",
     "aggregator",
     "build_report",
+    "call_target_builder",
     "call_with_seed",
     "canonical_json",
     "compare",
@@ -125,6 +128,7 @@ __all__ = [
     "load_benchmark",
     "metric",
     "re_eval",
+    "resolve_target",
     "resolve_ref",
     "run_benchmark",
     "sample_fingerprint",
@@ -134,6 +138,7 @@ __all__ = [
     "sha256_obj",
     "test",
     "test_consumes_seed",
+    "target",
     "target_consumes_seed",
     "verify_digest",
 ]

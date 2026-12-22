@@ -183,7 +183,11 @@ def _environment_digest() -> str:
     )
 
 
-def _target_fingerprint(target: Any) -> str:
+def _target_fingerprint(
+    target: Any,
+    *,
+    target_ref: ArtifactRef | None = None,
+) -> str:
     if isinstance(target, ArtifactRef):
         return target.digest
     if callable(target):
@@ -197,14 +201,16 @@ def _target_fingerprint(target: Any) -> str:
                 "target.__evalkit_fingerprint__ must be a non-empty string"
             )
         return explicit if explicit.startswith("sha256:") else sha256_obj(explicit)
+    fingerprint = getattr(target, "fingerprint", None)
+    if isinstance(fingerprint, str):
+        return fingerprint if fingerprint.startswith("sha256:") else sha256_obj(fingerprint)
+    if target_ref is not None:
+        return target_ref.digest
     if callable(target):
         try:
             return sha256_callable(target)
         except EvalKitError:
             pass
-    fingerprint = getattr(target, "fingerprint", None)
-    if isinstance(fingerprint, str):
-        return fingerprint if fingerprint.startswith("sha256:") else sha256_obj(fingerprint)
     try:
         return sha256_obj(target)
     except EvalKitError as exc:
@@ -1191,6 +1197,8 @@ class ExperimentLedger:
             ("evaluator", manifest.evaluators),
             ("metric", manifest.metrics),
         ]
+        if manifest.target is not None:
+            checks.append(("target", (manifest.target,)))
         if report is not None:
             aggregator_refs = [
                 metric.aggregator_ref
@@ -1669,6 +1677,7 @@ def _run_one_seed(
     metric_refs: Sequence[ArtifactRef],
     target: Any,
     target_fingerprint: str | None,
+    target_ref: ArtifactRef | None,
     runner: Runner,
     ledger: ExperimentLedger,
     strict_lock: bool,
@@ -1686,12 +1695,13 @@ def _run_one_seed(
         dataset=dataset_record.ref,
         dataset_content_digest=dataset_content,
         test=test_record.ref,
+        target=target_ref,
         evaluators=[record.ref for record in evaluator_records],
         metrics=list(metric_refs),
         target_fingerprint=(
             target_fingerprint
             if target_fingerprint is not None
-            else _target_fingerprint(target)
+            else _target_fingerprint(target, target_ref=target_ref)
         ),
         runtime_name=runner.runtime_name,
         runtime_config_digest=_runtime_config_digest(runner, timeout_s),
@@ -1791,6 +1801,7 @@ def eval_run(
     trace_dir: str | Path | None = None,
     judge_config: dict[str, Any] | None = None,
     target_fingerprint: str | None = None,
+    target_ref: ArtifactRef | None = None,
     aggregator: Any = None,
     aggregators: Any = None,
 ) -> EvalRunResult:
@@ -1842,6 +1853,8 @@ def eval_run(
 
     if runner is not None and runtime is not None:
         raise SchemaError("Provide either runner or runtime, not both")
+    if target_ref is not None and not isinstance(target_ref, ArtifactRef):
+        raise SchemaError("target_ref must be an ArtifactRef or None")
     if runner is None:
         selected_runtime = runtime or "local"
         if selected_runtime not in ("local", "mp"):
@@ -1882,6 +1895,7 @@ def eval_run(
             metric_refs=metric_refs,
             target=target,
             target_fingerprint=target_fingerprint,
+            target_ref=target_ref,
             runner=runner,
             ledger=active_ledger,
             strict_lock=strict_lock,

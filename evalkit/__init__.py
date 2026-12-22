@@ -40,14 +40,16 @@ from .core import (
     load_benchmark,
     metric,
     re_eval,
+    resolve_target,
     run_benchmark,
     sample_fingerprint,
+    target,
     test,
     test_consumes_seed,
     target_consumes_seed,
 )
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 
 __all__ = [
     "ArtifactNotFoundError",
@@ -89,8 +91,10 @@ __all__ = [
     "load_benchmark",
     "metric",
     "re_eval",
+    "resolve_target",
     "run_benchmark",
     "sample_fingerprint",
+    "target",
     "test",
     "test_consumes_seed",
     "target_consumes_seed",

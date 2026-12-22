@@ -15,7 +15,7 @@ from .errors import SchemaError
 from .ledger import EvalRunResult, eval_run
 from .report import _normalize_aggregator
 from .registry import ComponentRegistry, default_registry
-from .runner import resolve_component
+from .runner import call_target_builder, resolve_component
 
 BenchmarkFormat = Literal["auto", "yaml", "json"]
 
@@ -29,6 +29,7 @@ class BenchmarkSpec(BaseModel):
     benchmark_id: str = Field(min_length=1)
     dataset: ArtifactRef
     test: ArtifactRef
+    target: ArtifactRef | None = None
     evaluators: list[ArtifactRef] = Field(default_factory=list)
     metrics: list[ArtifactRef] = Field(default_factory=list)
     aggregator: ArtifactRef | None = None
@@ -180,6 +181,8 @@ def run_benchmark(
     benchmark: str | Path | Mapping[str, Any] | BenchmarkSpec,
     *,
     target: Any = None,
+    target_ref: ArtifactRef | None = None,
+    target_config: Mapping[str, Any] | None = None,
     seeds: list[int] | None = None,
     ledger: Any = None,
     registry: ComponentRegistry | None = None,
@@ -216,11 +219,28 @@ def run_benchmark(
         )
     for metric_ref in derived:
         active_registry.resolve_ref(metric_ref, kind="metric", strict_lock=True)
+    resolved_target = target
+    resolved_target_ref = target_ref
+    if spec.target is not None:
+        if target is not None or target_ref is not None:
+            raise SchemaError(
+                "Benchmark declares a locked target; do not pass a separate "
+                "target or target_ref"
+            )
+        target_record = resolve_component(
+            spec.target,
+            expected_kind="target",
+            registry=active_registry,
+            strict_lock=True,
+        )
+        resolved_target = call_target_builder(target_record.target, target_config)
+        resolved_target_ref = target_record.ref
     return eval_run(
         dataset=spec.dataset,
         test=spec.test,
         evaluators=[record.ref for record in evaluator_records],
-        target=target,
+        target=resolved_target,
+        target_ref=resolved_target_ref,
         seeds=effective_seeds,
         benchmark_id=spec.benchmark_id,
         runner=runner,

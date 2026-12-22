@@ -43,7 +43,7 @@ Dataset ─▶ Sample ─▶ Test ─▶ ExecutionRecord ─▶ EvaluationRecord
 ```
 
 - **Dataset**：返回样本列表（dict 或 `Sample`），每个样本至少包含 `sample_id` 与 `input`，可含 `reference`、`metadata`；`metadata` 会持久化到 `EvaluationRecord` 并可供 evaluator 读取。
-- **Target 指纹**：`RunManifest.target_fingerprint` 优先使用 target 的 `__evalkit_fingerprint__`（或 `fingerprint` 属性）或显式 `target_fingerprint`；不可确定性指纹化对象（例如依赖 `repr` 内存地址）会抛 `SchemaError`。
+- **Target 组件与指纹**：target 可来自 legacy 脚本命名空间（`target`/`TARGET`/`build_target(config)`）或注册为 `@target` 锁定组件；组件 target 的 ref 写入 `RunManifest.target`。`RunManifest.target_fingerprint` 优先使用显式 `target_fingerprint`，其次 target 的 `__evalkit_fingerprint__`（或 `fingerprint` 属性），无显式指纹协议时回退到锁定 target ref digest；不可确定性指纹化对象（例如依赖 `repr` 内存地址）会抛 `SchemaError`。
 - **Test**：执行推理/抽取，返回 prediction dict；不可预期的单样本异常或超时会被降级为 `failed`/`timeout` 记录，不中断整批任务。
 - **Evaluator / Metric**：接收持久化的 `EvaluationRecord` 并产出每样本 `MetricResult`；对脏样本默认返回 `skipped`、`score=None`。
 - **Ledger**：把 Manifest、执行记录、评估记录、指标结果与 trace 写入本地目录，支持幂等续跑、免推理重评分、比较和完整性校验。
@@ -132,7 +132,7 @@ target = MyRagTarget()
 `--script` 加载的脚本应满足：
 
 1. 至少定义一个带 `@dataset` 装饰的 dataset 组件（脚本命名空间中的装饰函数会被 CLI 注册）。
-2. 定义一个模块级 `target`（或环境变量无关的 `TARGET` / `build_target(config)`；`--config` 解析结果会作为参数传入，未传时为 `None`）供插件 test 调用；target 应提供 `__evalkit_fingerprint__` 等稳定指纹。
+2. 定义一个模块级 `target`（或环境变量无关的 `TARGET` / `build_target(config)`；`--config` 解析结果会作为参数传入，未传时为 `None`）供插件 test 调用；target 应提供 `__evalkit_fingerprint__` 等稳定指纹。也可以改用 `@target("my_target_adapter", version="1.0.0")` 装饰工厂函数并通过 `--target`/`--plugin`/Benchmark `target` ref 选择，此时 target ref 会被锁定并写入 manifest。
 3. 需要自定义 test/evaluator/metric 时，使用 `evalkit.core` 的装饰器（或插件工厂函数）；可通过 `--dataset`、`--dataset-version`、`--test`、`--test-version`、`--evaluator`、`--evaluator-version` 显式指定组件 id 与版本。
 
 如果不传 `--plugin`，CLI 会优先使用脚本内注册的 test/evaluator；如果注册了多个同类组件，需要使用显式 id 消除歧义。
@@ -150,6 +150,10 @@ dataset:
   digest: sha256:...
 test:
   artifact_id: rag_qa_test
+  version: 1.0.0
+  digest: sha256:...
+target:
+  artifact_id: my_target_adapter
   version: 1.0.0
   digest: sha256:...
 evaluators:
@@ -172,13 +176,18 @@ seeds: [42, 2026]
 ```bash
 .venv/bin/evalkit run --benchmark bench.yaml --script my_experiment.py \
   --output-dir .evalkit/runs --run-id bench-run
+
+# 当 dataset/test/target/evaluator/metric 均由 entry point 插件提供时，无需 --script：
+.venv/bin/evalkit run --benchmark bench.yaml --plugin my_project \
+  --strict-lock --output-dir .evalkit/runs --run-id bench-run
 ```
 
 要点：
 
-- `--script` 继续提供 dataset/target 或脚本内组件；`--benchmark` 指定 declarative 定义，`--seeds` 显式覆盖 YAML 中的 `seeds`，`--aggregator` 可覆盖 YAML 中的 aggregator。
+- `--script` 继续提供 dataset/target 或脚本内组件；`--benchmark` 指定 declarative 定义，`--seeds` 显式覆盖 YAML 中的 `seeds`，`--aggregator` 可覆盖 YAML 中的 aggregator。若 YAML 声明了锁定 `target` ref，`run_benchmark` 会在推理前以 strict lock 解析并通过 `@target` 工厂构造 target，此时 CLI 的 `--target`/`--target-version` 会被拒绝以避免绕过锁定声明。
+- 未声明 Benchmark `target` 时，CLI 按显式 `--target`/`--target-version`、匹配 `--plugin` 前缀的唯一 target 组件、脚本 `@target` 组件、legacy 脚本命名空间 target 的顺序解析 target；多个候选需用 `--target` 显式选择。`--config` 会传给 `@target` 工厂（支持 `config` 位置参数、`config=` 关键字或 `**kwargs`，工厂无参数时不传）。
 - 省略 `metrics` 时由 evaluator metadata 推导；显式提供 `metrics` 时必须与 evaluator metadata 的 metric refs 完全一致，否则抛 `SchemaError`。`seeds` 不允许重复。
-- 显式调用方的 `judge_config`/`target_fingerprint` 参数可以覆盖 YAML/JSON 中对应字段；未传时使用声明值。执行前会以 strict lock 校验 aggregator 与 metric refs，避免推理后才失败。要让声明式 Benchmark 显式锁住缓存目标，请在 YAML/JSON spec 中写入 `target_fingerprint` 或由 CLI 传入 `--target-fingerprint`；未显式提供时沿用 target 的 `__evalkit_fingerprint__`/`fingerprint` 协议或可规范化对象指纹，无法确定性指纹化时 fail-closed 抛 `SchemaError`。
+- 显式调用方的 `judge_config`/`target_fingerprint` 参数可以覆盖 YAML/JSON 中对应字段；未传时使用声明值。执行前会以 strict lock 校验 target/aggregator/metric refs，避免推理后才失败。要让声明式 Benchmark 显式锁住缓存目标，可写入 `target` ref（推荐，同时锁定组件实现与 ref digest）以及 `target_fingerprint` 或由 CLI 传入 `--target-fingerprint`；未显式提供 `target_fingerprint` 时沿用 target 的 `__evalkit_fingerprint__`/`fingerprint` 协议，无显式协议时回退到 target ref digest，无法确定性指纹化时 fail-closed 抛 `SchemaError`。
 - 加载、digest 校验、metrics 校验或执行失败均 fail-closed：CLI 向 stderr 输出 JSON 错误并返回非零退出码。
 - Python 等价入口为 `load_benchmark(path)` + `run_benchmark(spec, target=..., ledger=..., registry=...)`。
 
@@ -639,7 +648,7 @@ Worker 将结果写到工作区的 `results/<sample_id>.json`（或完整 `Execu
 外部项目无需修改 EvalKit 主仓库即可注册自己的插件组件。示例包 `my_pkg` 中的 `plugin.py`：
 
 ```python
-from evalkit.core import ComponentRecord, ComponentRegistry, metric
+from evalkit.core import ComponentRecord, ComponentRegistry, metric, target
 
 
 def register_components(registry: ComponentRegistry) -> list[ComponentRecord]:
@@ -647,7 +656,24 @@ def register_components(registry: ComponentRegistry) -> list[ComponentRecord]:
     def my_project_score(record):
         return {"score": 1.0 if record.prediction else 0.0}
 
-    return [registry.resolve_ref(my_project_score.__evalkit_ref__)]
+    @target("my_project_target", version="1.0.0", registry=registry)
+    def build_target(config=None):
+        class Adapter:
+            def answer(self, sample):
+                return "aspect"
+
+        return Adapter()
+
+    return [
+        registry.resolve_ref(
+            my_project_score.__evalkit_ref__,
+            kind="metric",
+        ),
+        registry.resolve_ref(
+            build_target.__evalkit_ref__,
+            kind="target",
+        ),
+    ]
 ```
 
 在外部项目的 `pyproject.toml` 中声明 entry point：
@@ -667,16 +693,16 @@ registry.discover_entry_points()
 print([(r.kind, r.ref.artifact_id) for r in registry.components()])
 ```
 
-CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件；多个同类组件请使用显式 `--dataset` / `--test` / `--evaluator` 及版本参数。
+CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在唯一匹配时直接解析 `target` 组件（无需 `--script`）；多个同类组件请使用显式 `--dataset` / `--test` / `--target` / `--evaluator` 及版本参数。`evalkit verify` 会自动加载已安装插件以重算 manifest 中 dataset/test/target/evaluator/metric 的 digest；只有某组件定义来自脚本时才需要传 `--script`。
 
 ## 9. CLI 速查
 
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
-| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；metric error 默认非零退出 |
+| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；target 可由插件/Benchmark ref/脚本解析；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出 |
 | `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--summary-only`, `--allow-metric-errors`, `--output-dir` | 零推理重评分并写入新 run/Report |
 | `evalkit compare` | `run_ids...`, `--strict-lock`, `--script`, `--config`, `--aggregator`/`--aggregator-version`, `--output-dir` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation` |
-| `evalkit verify` | `run_id`, `--script`, `--config`, `--allow-unresolved`, `--allow-metric-errors`, `--allow-missing-integrity`, `--output-dir` | 严格校验 Manifest/ArtifactRef/样本指纹/组件解析/文件完整性；通常需 `--script`/插件定义，离线核验用 `--allow-unresolved`；缺失/不可读 `integrity.json` 默认返回非零，显式 `--allow-missing-integrity` 降级告警并输出 `integrity_checked: false` |
+| `evalkit verify` | `run_id`, `--script`, `--config`, `--strict-lock`, `--allow-unresolved`, `--allow-metric-errors`, `--allow-missing-integrity`, `--output-dir` | 始终执行严格校验（接受显式 `--strict-lock`）：Manifest/ArtifactRef/样本指纹/组件解析/文件完整性；通常需 `--script`/插件定义，离线核验用 `--allow-unresolved`；缺失/不可读 `integrity.json` 默认返回非零，显式 `--allow-missing-integrity` 降级告警并输出 `integrity_checked: false` |
 
 `--output-dir` 默认 `.evalkit/runs`。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
 
@@ -685,6 +711,7 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件；多个�
 | 现象 | 原因与处理 |
 | --- | --- |
 | `No dataset component found` | `evalkit run` 需要 `--script` 中定义 `@dataset`，或通过插件/显式 `--dataset` 提供数据集组件 |
+| `No target component found` | 需要 `--script` 的 legacy target/build_target、`@target` 组件、`--target`/`--target-version` 或 `--plugin` 前缀下唯一 target 组件；声明式 Benchmark 可直接写入锁定 `target` ref |
 | 声明式 Benchmark 报 `SchemaError` | `strict_lock` 必须为 true、字段不可多余、`metrics` 必须与 evaluator metadata 完全一致；文件必须是 `.yaml`/`.yml`/`.json` 或映射 |
 | 声明式 Benchmark 报 `DigestMismatchError` | YAML/JSON 中 `ArtifactRef.digest` 与 registry/组件源码不一致；重新从 `__evalkit_ref__` 生成锁定引用 |
 | `latency_ms`/`token_usage` 为 `skipped` | 没有执行延迟或目标未返回保留键 `usage`；让 target/test 输出 `usage`，或检查 `EvaluationRecord` 字段 |
