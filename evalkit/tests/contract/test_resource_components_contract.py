@@ -197,7 +197,16 @@ def test_collect_components_and_register_components_bulk_api() -> None:
     }
     target_registry = ComponentRegistry()
     registered = register_components(target_registry, module)
-    assert len(registered) == 3
+    assert len(registered) == 4
+    assert {record.kind for record in registered} == {
+        "dataset",
+        "test",
+        "metric",
+    }
+    assert any(
+        record.kind == "test" and record.ref.artifact_id == "target_predict"
+        for record in registered
+    )
     for record in registered:
         assert target_registry.resolve_ref(
             record.ref,
@@ -206,7 +215,13 @@ def test_collect_components_and_register_components_bulk_api() -> None:
         ).ref == record.ref
 
     from_list = register_components(target_registry, [load_data])
-    assert len(from_list) == 1
+    assert len(from_list) == 2
+    without_builtin = register_components(
+        target_registry,
+        [load_data],
+        include_builtin=False,
+    )
+    assert len(without_builtin) == 1
     with pytest.raises(SchemaError):
         collect_components(123)
 

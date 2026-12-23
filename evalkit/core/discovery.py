@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import warnings
 from collections.abc import Iterable
 from types import ModuleType
 from typing import Any
+from weakref import WeakSet
 
 from .contracts import ArtifactRef
 from .errors import SchemaError
@@ -16,6 +18,24 @@ from .registry import (
     ComponentRegistry,
     default_registry,
 )
+from .targets import builtin_target_test_ref, register_builtin_target_test
+
+_WARNED_BUILTIN_DUPLICATES: WeakSet[ComponentRegistry] = WeakSet()
+_BULK_BUILTIN_REGISTRIES: WeakSet[ComponentRegistry] = WeakSet()
+
+
+def _warn_duplicate_builtin(registry: ComponentRegistry) -> None:
+    if registry in _WARNED_BUILTIN_DUPLICATES:
+        return
+    _WARNED_BUILTIN_DUPLICATES.add(registry)
+    warnings.warn(
+        "register_components() already registers the built-in target_predict "
+        "test by default; it was already registered on this registry, so a "
+        "manual register_builtin_target_test() call is redundant. Remove the "
+        "manual call or pass include_builtin=False to silence this warning.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 def _component_from_object(value: Any) -> ComponentRecord | None:
@@ -89,12 +109,15 @@ def collect_components(source: Any) -> list[ComponentRecord]:
 def register_components(
     registry: ComponentRegistry | None = None,
     *sources: Any,
+    include_builtin: bool = True,
 ) -> list[ComponentRecord]:
     """Collect and register decorated components in bulk.
 
     If the first argument is a registry instance it is used as the target;
     otherwise all arguments are treated as component sources and registered in
-    the default registry.
+    the default registry. By default the built-in ``target_predict`` test is
+    registered as well and returned in the complete ``ComponentRecord`` list;
+    pass ``include_builtin=False`` to omit it.
     """
     if isinstance(registry, ComponentRegistry):
         active = registry
@@ -103,16 +126,45 @@ def register_components(
         active = default_registry
         originals = (registry, *sources)
     registered: list[ComponentRecord] = []
+    seen: set[tuple[str, str, str]] = set()
+    if include_builtin:
+        builtin_ref = builtin_target_test_ref()
+        if (builtin_ref.artifact_id, builtin_ref.version) in active:
+            if active not in _BULK_BUILTIN_REGISTRIES:
+                _warn_duplicate_builtin(active)
+        else:
+            _BULK_BUILTIN_REGISTRIES.discard(active)
+        builtin_ref = register_builtin_target_test(active)
+        _BULK_BUILTIN_REGISTRIES.add(active)
+        builtin_record = active.resolve_ref(
+            builtin_ref,
+            kind="test",
+            strict_lock=False,
+        )
+        key = (
+            builtin_record.kind,
+            builtin_record.ref.artifact_id,
+            builtin_record.ref.version,
+        )
+        registered.append(builtin_record)
+        seen.add(key)
     for source in originals:
         for record in collect_components(source):
-            registered.append(
-                active.register(
-                    record.kind,
-                    record.ref,
-                    record.target,
-                    metadata=dict(record.metadata),
-                )
+            registered_record = active.register(
+                record.kind,
+                record.ref,
+                record.target,
+                metadata=dict(record.metadata),
             )
+            key = (
+                registered_record.kind,
+                registered_record.ref.artifact_id,
+                registered_record.ref.version,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            registered.append(registered_record)
     return registered
 
 

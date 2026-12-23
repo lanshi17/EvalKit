@@ -3,6 +3,7 @@
 from .contracts import (
     Aggregation,
     ArtifactRef,
+    ClaimScope,
     Direction,
     EmptyPolicy,
     EvaluationRecord,
@@ -79,8 +80,16 @@ from .ledger import (
     ExperimentLedger,
     MetricComparison,
     compare,
+    compare_family,
     eval_run,
     re_eval,
+)
+from .stats import (
+    adjust_p_values,
+    benjamini_hochberg,
+    holm,
+    paired_bootstrap,
+    paired_t_test,
 )
 from .report import AggregatorRecord, build_report
 from .discovery import collect_components, register_components
@@ -90,6 +99,18 @@ from .benchmark import (
     BenchmarkSpec,
     load_benchmark,
     run_benchmark,
+)
+from .plan import (
+    ContrastSpec,
+    ExperimentSpec,
+    GateSpec,
+    PLAN_SCHEMA_VERSION,
+    PlanExperiment,
+    PlanSpec,
+    StageSpec,
+    expand_plan_experiments,
+    load_plan,
+    validate_plan_references,
 )
 from .project import (
     PROJECT_SCHEMA_VERSION,
@@ -114,6 +135,17 @@ __all__ = [
     "ComponentRecord",
     "ComponentRegistry",
     "ComparisonResult",
+    "ContrastSpec",
+    "ExperimentSpec",
+    "GateSpec",
+    "PLAN_SCHEMA_VERSION",
+    "PlanExperiment",
+    "PlanSpec",
+    "StageSpec",
+    "expand_plan_experiments",
+    "load_plan",
+    "validate_plan_references",
+    "ClaimScope",
     "DIGEST_PREFIX",
     "DigestMismatchError",
     "Direction",
@@ -153,6 +185,12 @@ __all__ = [
     "call_with_seed",
     "canonical_json",
     "compare",
+    "compare_family",
+    "adjust_p_values",
+    "benjamini_hochberg",
+    "holm",
+    "paired_bootstrap",
+    "paired_t_test",
     "collect_components",
     "current_seed_context",
     "dataset_content_digest",

@@ -15,6 +15,7 @@ from .hashing import sha256_obj
 
 Status = Literal["ok", "partial", "failed", "timeout"]
 Direction = Literal["maximize", "minimize"]
+ClaimScope = Literal["exploratory", "development_reuse", "confirmatory"]
 MissingPolicy = Literal["nan", "zero", "skip", "error"]
 Aggregation = Literal["mean", "micro_f1", "macro_f1", "weighted_mean"]
 EmptyPolicy = Literal["skipped", "zero", "one", "error"]
@@ -237,6 +238,46 @@ class RunManifest(_FrozenStrictModel):
     dataset_config: dict[str, Any] | None = None
     target_config: dict[str, Any] | None = None
     resources: list[ResourceRef] = Field(default_factory=list)
+    stage_id: str | None = None
+    experiment_id: str | None = None
+    family_id: str | None = None
+    claim_scope: ClaimScope | None = None
+    confirmatory_allowed: bool = False
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator(
+        "stage_id",
+        "experiment_id",
+        "family_id",
+        "claim_scope",
+    )
+    @classmethod
+    def _non_blank_metadata(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("manifest metadata identifiers must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_confirmatory_scope(self) -> "RunManifest":
+        if self.confirmatory_allowed and self.claim_scope != "confirmatory":
+            raise ValueError(
+                "confirmatory_allowed=True requires claim_scope='confirmatory'"
+            )
+        return self
+
+    @field_validator("tags")
+    @classmethod
+    def _valid_tags(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("manifest tags must be non-empty strings")
+            if item in seen:
+                raise ValueError(f"duplicate manifest tag: {item!r}")
+            seen.add(item)
+            cleaned.append(item)
+        return cleaned
 
 
 def sample_fingerprint(
@@ -282,6 +323,7 @@ __all__ = [
     "SampleView",
     "Status",
     "ZeroDenominatorPolicy",
+    "ClaimScope",
     "dataset_content_digest",
     "sample_fingerprint",
 ]

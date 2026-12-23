@@ -222,6 +222,13 @@ def run_benchmark(
     judge_config: dict[str, Any] | None = None,
     target_fingerprint: str | None = None,
     aggregator: Any = None,
+    stage_id: str | None = None,
+    experiment_id: str | None = None,
+    family_id: str | None = None,
+    claim_scope: Any = None,
+    confirmatory_allowed: bool = False,
+    tags: list[str] | None = None,
+    rerun_failed: bool = False,
 ) -> EvalRunResult:
     spec = load_benchmark(benchmark)
     effective_dataset_config = normalize_runtime_config(
@@ -303,6 +310,13 @@ def run_benchmark(
         resources=spec.resources,
         resource_base_dir=resource_base_dir,
         aggregator=effective_aggregator,
+        stage_id=stage_id,
+        experiment_id=experiment_id,
+        family_id=family_id,
+        claim_scope=claim_scope,
+        confirmatory_allowed=confirmatory_allowed,
+        tags=tags,
+        rerun_failed=rerun_failed,
     )
 
 

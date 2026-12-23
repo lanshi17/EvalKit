@@ -9,6 +9,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import sys
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
@@ -21,6 +22,7 @@ from pydantic import ValidationError
 
 from .contracts import (
     ArtifactRef,
+    ClaimScope,
     EvaluationRecord,
     ExecutionRecord,
     MetricSpec,
@@ -64,6 +66,14 @@ from .runner import (
     normalize_samples,
 )
 from .seeds import target_consumes_seed, test_consumes_seed
+from .stats import (
+    adjust_p_values,
+    benjamini_hochberg,
+    holm,
+    paired_bootstrap,
+    paired_t_test,
+)
+from .targets import resolve_target
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _RUN_FILES = (
@@ -189,6 +199,28 @@ def _environment_digest() -> str:
     )
 
 
+def environment_digest() -> str:
+    """Return the runtime-only environment digest recorded in manifests."""
+    return _environment_digest()
+
+
+def runtime_config_digest(
+    runner: Runner,
+    timeout_s: float | None = None,
+) -> str:
+    """Return the canonical runtime configuration digest for a runner."""
+    return _runtime_config_digest(runner, timeout_s)
+
+
+def compute_target_fingerprint(
+    target: Any,
+    *,
+    target_ref: ArtifactRef | None = None,
+) -> str:
+    """Resolve the target fingerprint using the manifest precedence protocol."""
+    return _target_fingerprint(target, target_ref=target_ref)
+
+
 def _target_fingerprint(
     target: Any,
     *,
@@ -237,6 +269,20 @@ def _same_ref(left: ArtifactRef, right: ArtifactRef) -> bool:
 
 def _manifest_identity(manifest: RunManifest) -> str:
     return canonical_json(manifest.model_dump(mode="json", exclude={"created_at"}))
+
+
+def manifest_difference_fields(
+    existing: RunManifest,
+    candidate: RunManifest,
+) -> list[str]:
+    """Return sorted manifest field names that differ (ignoring created_at)."""
+    left = existing.model_dump(mode="json", exclude={"created_at"})
+    right = candidate.model_dump(mode="json", exclude={"created_at"})
+    return sorted(
+        key
+        for key in set(left) | set(right)
+        if left.get(key) != right.get(key)
+    )
 
 
 def _runtime_config_digest(
@@ -343,9 +389,11 @@ class ComparisonResult(Mapping[str, Any]):
         self,
         run_ids: Sequence[str],
         metrics: dict[str, MetricComparison],
+        family: dict[str, Any] | None = None,
     ) -> None:
         self.run_ids = list(run_ids)
         self.metrics = metrics
+        self.family = family
 
     @property
     def mean(self) -> float | None:
@@ -394,6 +442,7 @@ class ComparisonResult(Mapping[str, Any]):
             "error_count": self.error_count,
             "ci95_low": self.ci95_low,
             "ci95_high": self.ci95_high,
+            "family": self.family,
         }
 
     def __getitem__(self, key: str) -> Any:
@@ -407,6 +456,7 @@ class ComparisonResult(Mapping[str, Any]):
             "error_count",
             "ci95_low",
             "ci95_high",
+            "family",
         ):
             return getattr(self, key)
         if key in self.metrics:
@@ -434,11 +484,12 @@ class ComparisonResult(Mapping[str, Any]):
                 "error_count",
                 "ci95_low",
                 "ci95_high",
+                "family",
             )
         )
 
     def __len__(self) -> int:
-        return 9
+        return 10
 
 
 def _population_std(values: Sequence[float]) -> float:
@@ -506,16 +557,342 @@ def _mean(values: Sequence[float]) -> float:
     return math.fsum(values) / len(values)
 
 
+def _normalize_correction(correction: Any) -> str:
+    normalized = str(correction or "holm").strip().lower()
+    if normalized not in ("holm", "bh", "benjamini_hochberg", "fdr", "none", "raw", "identity"):
+        raise SchemaError(f"Unknown p-value correction method: {correction!r}")
+    if normalized in ("raw", "identity"):
+        return "none"
+    if normalized in ("benjamini_hochberg", "fdr"):
+        return "bh"
+    return normalized
+
+
+def _normalize_contrasts(
+    contrasts: Any,
+    run_ids: Sequence[str],
+    *,
+    family: str | None,
+) -> list[dict[str, str]]:
+    known = list(run_ids)
+    if contrasts is None:
+        if family is None:
+            return []
+        if len(known) < 2:
+            raise SchemaError("family comparison requires at least two runs or explicit contrasts")
+        return [
+            {
+                "id": f"{known[0]}_vs_{candidate}",
+                "baseline": known[0],
+                "candidate": candidate,
+            }
+            for candidate in known[1:]
+        ]
+    raw_items: list[tuple[str | None, Any]] = []
+    if isinstance(contrasts, Mapping):
+        raw_items = [(str(key), value) for key, value in contrasts.items()]
+    elif isinstance(contrasts, Sequence) and not isinstance(contrasts, (str, bytes)):
+        raw_items = [(None, item) for item in contrasts]
+    else:
+        raise SchemaError("contrasts must be a mapping or sequence")
+    normalized: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for explicit_id, item in raw_items:
+        baseline: Any = None
+        candidate: Any = None
+        contrast_id = explicit_id
+        if isinstance(item, Mapping):
+            baseline = item.get("baseline")
+            candidate = item.get("candidate")
+            if contrast_id is None:
+                contrast_id = item.get("id")
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            baseline, candidate = item
+        elif isinstance(item, (list, tuple)) and len(item) == 3:
+            if contrast_id is None:
+                contrast_id = item[0]
+            baseline, candidate = item[1], item[2]
+        elif isinstance(item, str):
+            text = item.strip()
+            if "=" in text and ":" in text.split("=", 1)[0]:
+                pass
+            if "=" in text:
+                left, right = text.split("=", 1)
+                if ":" in left:
+                    contrast_id = left
+                    text = right
+                else:
+                    contrast_id = left
+                    text = right
+            if ":" not in text:
+                raise SchemaError(f"Invalid contrast string: {item!r}")
+            baseline, candidate = text.split(":", 1)
+        else:
+            raise SchemaError(f"Unsupported contrast declaration: {item!r}")
+        if not isinstance(baseline, str) or not isinstance(candidate, str):
+            raise SchemaError("contrast baseline and candidate must be run_id strings")
+        if baseline not in known or candidate not in known:
+            raise SchemaError(
+                f"Contrast references unknown run_id(s): {baseline!r}, {candidate!r}"
+            )
+        if baseline == candidate:
+            raise SchemaError(f"Contrast baseline and candidate must differ: {baseline!r}")
+        if contrast_id is None:
+            contrast_id = f"{baseline}_vs_{candidate}"
+        contrast_id = str(contrast_id)
+        if not contrast_id.strip():
+            raise SchemaError("contrast id must not be blank")
+        if contrast_id in seen:
+            raise SchemaError(f"Duplicate contrast id: {contrast_id!r}")
+        seen.add(contrast_id)
+        normalized.append(
+            {
+                "id": contrast_id,
+                "baseline": baseline,
+                "candidate": candidate,
+            }
+        )
+    if not normalized:
+        raise SchemaError("contrasts must not be empty")
+    return normalized
+
+
+def _run_sample_fingerprints(
+    run_id: str,
+    evaluations: Sequence[EvaluationRecord],
+    executions: Sequence[ExecutionRecord] | None,
+) -> dict[str, str]:
+    fingerprints: dict[str, str] = {}
+    for record in evaluations:
+        fingerprints[record.sample_id] = sample_fingerprint(
+            record.input,
+            record.reference,
+        )
+    for light in executions or ():
+        lightweight = light.sample_fingerprint
+        if lightweight is None:
+            continue
+        evaluation_fp = fingerprints.get(light.sample_id)
+        if evaluation_fp is not None and not hmac.compare_digest(
+            evaluation_fp,
+            lightweight,
+        ):
+            raise DigestMismatchError(
+                f"ExecutionRecord sample_fingerprint for {light.sample_id!r} in "
+                f"run {run_id!r} does not match its EvaluationRecord content",
+                expected=evaluation_fp,
+                actual=lightweight,
+            )
+        fingerprints[light.sample_id] = lightweight
+    return fingerprints
+
+
+def _dataset_digest(
+    run_id: str,
+    evaluations: Sequence[EvaluationRecord],
+    manifests_by_run: Mapping[str, RunManifest] | None,
+) -> str | None:
+    if manifests_by_run is not None and run_id in manifests_by_run:
+        manifest = manifests_by_run[run_id]
+        if manifest.dataset_content_digest is not None:
+            return manifest.dataset_content_digest
+    if evaluations:
+        return dataset_content_digest(evaluations)
+    return None
+
+
+def _paired_metric_stats(
+    *,
+    baseline_run: str,
+    candidate_run: str,
+    baseline_results: Sequence[MetricResult],
+    candidate_results: Sequence[MetricResult],
+    evaluations_by_run: Mapping[str, Sequence[EvaluationRecord]],
+    executions_by_run: Mapping[str, Sequence[ExecutionRecord]] | None,
+    manifests_by_run: Mapping[str, RunManifest] | None,
+    baseline_value: float | None,
+    candidate_value: float | None,
+    bootstrap_resamples: int,
+    bootstrap_seed: int,
+) -> dict[str, Any]:
+    baseline_by_sample: dict[str, MetricResult] = {}
+    for result in baseline_results:
+        if result.sample_id in baseline_by_sample:
+            raise SchemaError(
+                f"Duplicate MetricResult for sample {result.sample_id!r} in run {baseline_run!r}"
+            )
+        baseline_by_sample[result.sample_id] = result
+    candidate_by_sample: dict[str, MetricResult] = {}
+    for result in candidate_results:
+        if result.sample_id in candidate_by_sample:
+            raise SchemaError(
+                f"Duplicate MetricResult for sample {result.sample_id!r} in run {candidate_run!r}"
+            )
+        candidate_by_sample[result.sample_id] = result
+
+    baseline_evaluations = list(evaluations_by_run.get(baseline_run, ()))
+    candidate_evaluations = list(evaluations_by_run.get(candidate_run, ()))
+    baseline_samples = {record.sample_id for record in baseline_evaluations}
+    candidate_samples = {record.sample_id for record in candidate_evaluations}
+    baseline_fingerprints = _run_sample_fingerprints(
+        baseline_run,
+        baseline_evaluations,
+        executions_by_run.get(baseline_run) if executions_by_run is not None else None,
+    )
+    candidate_fingerprints = _run_sample_fingerprints(
+        candidate_run,
+        candidate_evaluations,
+        executions_by_run.get(candidate_run) if executions_by_run is not None else None,
+    )
+    common_dataset_samples = sorted(baseline_samples & candidate_samples)
+    mismatches = [
+        sample_id
+        for sample_id in common_dataset_samples
+        if not hmac.compare_digest(
+            baseline_fingerprints.get(sample_id, ""),
+            candidate_fingerprints.get(sample_id, ""),
+        )
+    ]
+    if mismatches:
+        raise DigestMismatchError(
+            "Paired sample fingerprints differ between "
+            f"{baseline_run!r} and {candidate_run!r} for sample(s): {mismatches}",
+            expected=baseline_fingerprints.get(mismatches[0]),
+            actual=candidate_fingerprints.get(mismatches[0]),
+        )
+
+    def ok_scores(by_sample: Mapping[str, MetricResult]) -> dict[str, float]:
+        scores: dict[str, float] = {}
+        for sample_id, result in by_sample.items():
+            if result.status != "ok" or result.score is None:
+                continue
+            score = float(result.score)
+            if math.isfinite(score):
+                scores[sample_id] = score
+        return scores
+
+    baseline_ok = ok_scores(baseline_by_sample)
+    candidate_ok = ok_scores(candidate_by_sample)
+    paired_sample_ids = sorted(set(baseline_ok) & set(candidate_ok))
+    diffs = [
+        candidate_ok[sample_id] - baseline_ok[sample_id]
+        for sample_id in paired_sample_ids
+    ]
+    mean_diff = _mean(diffs) if diffs else None
+    std = _population_std(diffs) if diffs else 0.0
+    ci_low, ci_high = _ci95(diffs, mean_diff)
+    t_test = paired_t_test(diffs)
+    bootstrap = paired_bootstrap(
+        diffs,
+        resamples=bootstrap_resamples,
+        seed=bootstrap_seed,
+    )
+    baseline_digest = _dataset_digest(
+        baseline_run,
+        baseline_evaluations,
+        manifests_by_run,
+    )
+    candidate_digest = _dataset_digest(
+        candidate_run,
+        candidate_evaluations,
+        manifests_by_run,
+    )
+    dataset_consistent = baseline_digest == candidate_digest
+    return {
+        "baseline_run_id": baseline_run,
+        "candidate_run_id": candidate_run,
+        "definition": "candidate - baseline",
+        "n": len(diffs),
+        "sample_ids": paired_sample_ids,
+        "mean_diff": mean_diff,
+        "std": std,
+        "ci95_low": ci_low,
+        "ci95_high": ci_high,
+        "p_value": t_test.get("p_value"),
+        "t_stat": t_test.get("t_stat"),
+        "df": t_test.get("df"),
+        "test": t_test.get("method"),
+        "t_test": t_test,
+        "bootstrap": bootstrap,
+        "baseline_value": baseline_value,
+        "candidate_value": candidate_value,
+        "missing": {
+            "dataset_in_baseline": sorted(candidate_samples - baseline_samples),
+            "dataset_in_candidate": sorted(baseline_samples - candidate_samples),
+            "metric_in_baseline": sorted(set(candidate_ok) - set(baseline_ok)),
+            "metric_in_candidate": sorted(set(baseline_ok) - set(candidate_ok)),
+        },
+        "dataset": {
+            "consistent": dataset_consistent,
+            "content_digests": {
+                baseline_run: baseline_digest,
+                candidate_run: candidate_digest,
+            },
+            "fingerprints_match": True,
+            "fingerprint_mismatches": [],
+        },
+        "error_counts": {
+            baseline_run: sum(
+                1 for result in baseline_results if result.status == "error"
+            ),
+            candidate_run: sum(
+                1 for result in candidate_results if result.status == "error"
+            ),
+        },
+    }
+
+
+def _apply_family_correction(
+    entries: list[dict[str, Any]],
+    *,
+    method: str,
+) -> None:
+    indices = [
+        index
+        for index, entry in enumerate(entries)
+        if entry.get("p_value") is not None
+    ]
+    raw_values = [float(entries[index]["p_value"]) for index in indices]
+    holm_values = holm(raw_values)
+    bh_values = benjamini_hochberg(raw_values)
+    ahead_values = adjust_p_values(raw_values, method=method)
+    for position, index in enumerate(indices):
+        entries[index]["p_holm"] = holm_values[position]
+        entries[index]["p_bh"] = bh_values[position]
+        entries[index]["p_adjusted"] = ahead_values[position]
+        entries[index]["significant"] = ahead_values[position] <= 0.05
+
+
 def _build_comparison(
     run_ids: Sequence[str],
     results_by_run: Mapping[str, Sequence[MetricResult]],
     *,
     evaluations_by_run: Mapping[str, Sequence[EvaluationRecord]] | None = None,
+    executions_by_run: Mapping[str, Sequence[ExecutionRecord]] | None = None,
+    manifests_by_run: Mapping[str, RunManifest] | None = None,
     registry: ComponentRegistry | None = None,
     strict_lock: bool = False,
     aggregator: Any = None,
     aggregators: Any = None,
+    family: str | None = None,
+    contrasts: Any = None,
+    correction: str = "holm",
+    bootstrap_resamples: int = 2000,
+    bootstrap_seed: int = 42,
+    metrics: Sequence[str] | None = None,
 ) -> ComparisonResult:
+    active_correction = _normalize_correction(correction)
+    if isinstance(bootstrap_resamples, bool) or not isinstance(bootstrap_resamples, int) or bootstrap_resamples < 1:
+        raise SchemaError("bootstrap_resamples must be a positive integer")
+    if isinstance(bootstrap_seed, bool) or not isinstance(bootstrap_seed, int):
+        raise SchemaError("bootstrap_seed must be an integer")
+    family_id = str(family).strip() if family is not None else None
+    if family_id is not None and not family_id:
+        raise SchemaError("family must be a non-empty string or None")
+    contrast_specs = _normalize_contrasts(contrasts, run_ids, family=family_id)
+    if family_id is None and contrast_specs:
+        family_id = "default"
+
     grouped: dict[tuple[str, str], list[tuple[str, MetricResult]]] = {}
     versions_by_id: dict[str, set[str]] = {}
     digests_by_group: dict[tuple[str, str], str] = {}
@@ -537,6 +914,21 @@ def _build_comparison(
             grouped.setdefault(group_key, []).append((run_id, result))
             versions_by_id.setdefault(ref.artifact_id, set()).add(ref.version)
 
+    if metrics is not None:
+        requested = [str(item) for item in metrics]
+        known = set()
+        for (metric_id, version) in grouped:
+            known.add(metric_id)
+            known.add(f"{metric_id}@{version}")
+        unknown = sorted(set(requested) - known)
+        if unknown:
+            raise SchemaError(f"Unknown metrics requested for comparison: {unknown}")
+        grouped = {
+            key: value
+            for key, value in grouped.items()
+            if key[0] in requested or f"{key[0]}@{key[1]}" in requested
+        }
+
     default_agg, overrides = _normalize_aggregator_config(
         aggregator,
         aggregators,
@@ -554,7 +946,12 @@ def _build_comparison(
                 f"Unknown metrics in aggregators mapping: {unknown_override_keys}"
             )
 
+    evaluations_lookup: Mapping[str, Sequence[EvaluationRecord]] = (
+        evaluations_by_run if evaluations_by_run is not None else {}
+    )
     metric_comparisons: dict[str, MetricComparison] = {}
+    metric_keys_by_group: dict[tuple[str, str], str] = {}
+    paired_cache: dict[tuple[tuple[str, str], str, str], dict[str, Any]] = {}
     for (metric_id, version), entries in grouped.items():
         ref = refs_by_group[(metric_id, version)]
         spec = _metric_spec(ref, registry=registry, strict_lock=strict_lock)
@@ -577,7 +974,7 @@ def _build_comparison(
             evaluations_by_sample = (
                 {
                     record.sample_id: record
-                    for record in evaluations_by_run.get(run_id, ())
+                    for record in evaluations_lookup.get(run_id, ())
                 }
                 if evaluations_by_run is not None
                 else None
@@ -636,54 +1033,36 @@ def _build_comparison(
         paired: dict[str, Any] | None = None
         if len(run_ids) == 2:
             baseline_run, candidate_run = run_ids
-            baseline_results = {
-                result.sample_id: result
+            baseline_results = [
+                result
                 for entry_run_id, result in entries
                 if entry_run_id == baseline_run
-            }
-            candidate_results = {
-                result.sample_id: result
+            ]
+            candidate_results = [
+                result
                 for entry_run_id, result in entries
                 if entry_run_id == candidate_run
-            }
-            diffs: list[float] = []
-            paired_samples: list[str] = []
-            for sample_id in sorted(set(baseline_results) & set(candidate_results)):
-                base = baseline_results[sample_id]
-                cand = candidate_results[sample_id]
-                if (
-                    base.status != "ok"
-                    or cand.status != "ok"
-                    or base.score is None
-                    or cand.score is None
-                ):
-                    continue
-                base_score = float(base.score)
-                cand_score = float(cand.score)
-                if not (
-                    math.isfinite(base_score) and math.isfinite(cand_score)
-                ):
-                    continue
-                diffs.append(cand_score - base_score)
-                paired_samples.append(sample_id)
-            mean_diff = _mean(diffs) if diffs else None
-            paired_ci_low, paired_ci_high = _ci95(diffs, mean_diff)
-            paired = {
-                "baseline_run_id": baseline_run,
-                "candidate_run_id": candidate_run,
-                "definition": "candidate - baseline",
-                "n": len(diffs),
-                "sample_ids": paired_samples,
-                "mean_diff": mean_diff,
-                "std": _population_std(diffs) if diffs else 0.0,
-                "ci95_low": paired_ci_low,
-                "ci95_high": paired_ci_high,
-            }
+            ]
+            paired = _paired_metric_stats(
+                baseline_run=baseline_run,
+                candidate_run=candidate_run,
+                baseline_results=baseline_results,
+                candidate_results=candidate_results,
+                evaluations_by_run=evaluations_lookup,
+                executions_by_run=executions_by_run,
+                manifests_by_run=manifests_by_run,
+                baseline_value=per_run[baseline_run]["mean"],
+                candidate_value=per_run[candidate_run]["mean"],
+                bootstrap_resamples=bootstrap_resamples,
+                bootstrap_seed=bootstrap_seed,
+            )
+            paired_cache[((metric_id, version), baseline_run, candidate_run)] = paired
         key = (
             metric_id
             if len(versions_by_id.get(metric_id, ())) == 1
             else f"{metric_id}@{version}"
         )
+        metric_keys_by_group[(metric_id, version)] = key
         metric_comparisons[key] = MetricComparison(
             metric_id=metric_id,
             version=version,
@@ -700,7 +1079,69 @@ def _build_comparison(
             direction=spec.direction,
             paired=paired,
         )
-    return ComparisonResult(run_ids, metric_comparisons)
+
+    family_payload: dict[str, Any] | None = None
+    if contrast_specs:
+        family_tests: list[dict[str, Any]] = []
+        for contrast in contrast_specs:
+            baseline_run = contrast["baseline"]
+            candidate_run = contrast["candidate"]
+            for (metric_id, version), entries in grouped.items():
+                key = metric_keys_by_group[(metric_id, version)]
+                cache_key = ((metric_id, version), baseline_run, candidate_run)
+                stats = paired_cache.get(cache_key)
+                if stats is None:
+                    baseline_results = [
+                        result
+                        for entry_run_id, result in entries
+                        if entry_run_id == baseline_run
+                    ]
+                    candidate_results = [
+                        result
+                        for entry_run_id, result in entries
+                        if entry_run_id == candidate_run
+                    ]
+                    comparison = metric_comparisons[key]
+                    stats = _paired_metric_stats(
+                        baseline_run=baseline_run,
+                        candidate_run=candidate_run,
+                        baseline_results=baseline_results,
+                        candidate_results=candidate_results,
+                        evaluations_by_run=evaluations_lookup,
+                        executions_by_run=executions_by_run,
+                        manifests_by_run=manifests_by_run,
+                        baseline_value=comparison.per_run.get(baseline_run, {}).get("mean"),
+                        candidate_value=comparison.per_run.get(candidate_run, {}).get("mean"),
+                        bootstrap_resamples=bootstrap_resamples,
+                        bootstrap_seed=bootstrap_seed,
+                    )
+                    paired_cache[cache_key] = stats
+                family_tests.append(
+                    {
+                        "contrast": contrast["id"],
+                        "metric": key,
+                        "metric_id": metric_id,
+                        "version": version,
+                        "baseline_run_id": baseline_run,
+                        "candidate_run_id": candidate_run,
+                        "p_value": stats["p_value"],
+                        "p_holm": None,
+                        "p_bh": None,
+                        "p_adjusted": None,
+                        "significant": None,
+                        "paired": stats,
+                    }
+                )
+        _apply_family_correction(family_tests, method=active_correction)
+        family_payload = {
+            "family_id": family_id or "default",
+            "correction": active_correction,
+            "alpha": 0.05,
+            "size": len(family_tests),
+            "contrasts": contrast_specs,
+            "tests": family_tests,
+        }
+    return ComparisonResult(run_ids, metric_comparisons, family=family_payload)
 
 
 class ExperimentLedger:
@@ -744,6 +1185,161 @@ class ExperimentLedger:
 
     def exists(self, run_id: str) -> bool:
         return (self.run_dir(run_id) / "manifest.json").is_file()
+
+    def run_health(
+        self,
+        run_id: str,
+        *,
+        strict_lock: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect persisted run files and report whether the run is complete or failed."""
+        self._validate_run_id(run_id)
+        directory = self.run_dir(run_id)
+        if not directory.is_dir():
+            raise ArtifactNotFoundError(f"Run not found: {run_id!r}")
+        required = (
+            "manifest.json",
+            "executions.jsonl",
+            "evaluations.jsonl",
+            "metrics.jsonl",
+            "report.json",
+        )
+        missing = [name for name in required if not (directory / name).is_file()]
+        errors: list[str] = []
+        manifest: RunManifest | None = None
+        executions: list[ExecutionRecord] = []
+        evaluations: list[EvaluationRecord] = []
+        metric_results: list[MetricResult] = []
+        report: Report | None = None
+        corrupt = False
+        try:
+            manifest = self.load_manifest(run_id, strict_lock=strict_lock)
+        except (EvalKitError, ValidationError, OSError, ValueError) as exc:
+            corrupt = True
+            errors.append(f"manifest.json: {exc}")
+        if manifest is not None:
+            for label, loader in (
+                ("executions.jsonl", "load_executions"),
+                ("evaluations.jsonl", "load_evaluations"),
+                ("metrics.jsonl", "load_metric_results"),
+                ("report.json", "load_report"),
+            ):
+                if label in missing:
+                    continue
+                try:
+                    value = getattr(self, loader)(
+                        run_id,
+                        strict_lock=strict_lock,
+                    )
+                except (EvalKitError, ValidationError, OSError, ValueError) as exc:
+                    corrupt = True
+                    errors.append(f"{label}: {exc}")
+                    continue
+                if label == "executions.jsonl":
+                    executions = value
+                elif label == "evaluations.jsonl":
+                    evaluations = value
+                elif label == "metrics.jsonl":
+                    metric_results = value
+                else:
+                    report = value
+        ok_count = sum(1 for record in executions if record.status == "ok")
+        failed_count = sum(1 for record in executions if record.status == "failed")
+        timeout_count = sum(1 for record in executions if record.status == "timeout")
+        other_count = sum(
+            1
+            for record in executions
+            if record.status not in ("ok", "failed", "timeout")
+        )
+        metric_error_count = sum(
+            1
+            for result in metric_results
+            if result.status == "error"
+        ) + (
+            sum(1 for metric in report.metrics if metric.status == "error")
+            if report is not None
+            else 0
+        )
+        dirty_execution = failed_count + timeout_count + other_count
+        complete = (
+            not corrupt
+            and not missing
+            and dirty_execution == 0
+            and metric_error_count == 0
+        )
+        if corrupt:
+            state = "corrupt"
+        elif complete:
+            state = "complete"
+        else:
+            state = "failed"
+        return {
+            "run_id": run_id,
+            "exists": True,
+            "state": state,
+            "complete": complete,
+            "failed": state != "complete",
+            "execution_count": len(executions),
+            "ok_count": ok_count,
+            "failed_count": failed_count,
+            "timeout_count": timeout_count,
+            "other_count": other_count,
+            "evaluation_count": len(evaluations),
+            "metric_result_count": len(metric_results),
+            "metric_error_count": metric_error_count,
+            "missing_files": missing,
+            "errors": errors,
+            "integrity_present": (directory / "integrity.json").is_file(),
+        }
+
+    def prune(
+        self,
+        run_ids: str | Sequence[str],
+        *,
+        only_failed: bool = False,
+        dry_run: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Remove run directories from the ledger after validating their state."""
+        ids = [run_ids] if isinstance(run_ids, str) else list(run_ids)
+        if not ids:
+            raise SchemaError("prune requires at least one run_id")
+        if len(set(ids)) != len(ids):
+            raise SchemaError("prune received duplicate run_id values")
+        root_resolved = self.root.resolve()
+        plans: list[tuple[str, Path, dict[str, Any]]] = []
+        for run_id in ids:
+            self._validate_run_id(run_id)
+            directory = self.run_dir(run_id)
+            resolved = directory.resolve()
+            try:
+                resolved.relative_to(root_resolved)
+            except ValueError as exc:
+                raise SchemaError(
+                    f"Run directory escapes ledger root: {directory}"
+                ) from exc
+            if not resolved.is_dir():
+                raise ArtifactNotFoundError(f"Run not found: {run_id!r}")
+            health = self.run_health(run_id)
+            if only_failed and health["state"] == "complete":
+                raise SchemaError(
+                    f"Run {run_id!r} is complete; refusing to prune a healthy run "
+                    "with only_failed=True"
+                )
+            plans.append((run_id, resolved, health))
+        results: list[dict[str, Any]] = []
+        for run_id, resolved, health in plans:
+            if not dry_run:
+                shutil.rmtree(resolved)
+                self._integrity_results.pop(run_id, None)
+            results.append(
+                {
+                    "run_id": run_id,
+                    "state": health["state"],
+                    "directory": str(resolved),
+                    "removed": not dry_run,
+                }
+            )
+        return results
 
     def trace_path(self, run_id: str, sample_id: str, index: int = 0) -> Path:
         return (
@@ -856,8 +1452,17 @@ class ExperimentLedger:
         if manifest_path.is_file():
             existing = self.load_manifest(manifest.run_id)
             if _manifest_identity(existing) != _manifest_identity(manifest):
+                differing = manifest_difference_fields(existing, manifest)
+                try:
+                    health = self.run_health(manifest.run_id)["state"]
+                except EvalKitError:
+                    health = "unknown"
                 raise RegistryConflictError(
-                    f"Run {manifest.run_id!r} is already bound to a different manifest"
+                    f"Run {manifest.run_id!r} is already bound to a different "
+                    f"manifest (differing fields: {', '.join(differing) or 'unknown'}; "
+                    f"existing state: {health}). Use a new run_id, pass "
+                    "rerun_failed=True/--rerun-failed when the existing run failed, "
+                    "or remove it with ExperimentLedger.prune()/`evalkit prune`."
                 )
             return existing
         directory.mkdir(parents=True, exist_ok=True)
@@ -1312,6 +1917,12 @@ class ExperimentLedger:
         registry: ComponentRegistry | None = None,
         aggregator: Any = None,
         aggregators: Any = None,
+        family: str | None = None,
+        contrasts: Any = None,
+        correction: str = "holm",
+        bootstrap_resamples: int = 2000,
+        bootstrap_seed: int = 42,
+        metrics: Sequence[str] | None = None,
     ) -> ComparisonResult:
         if isinstance(run_ids, str):
             ids = [run_ids]
@@ -1319,10 +1930,17 @@ class ExperimentLedger:
             ids = list(run_ids)
         if not ids:
             raise SchemaError("compare requires at least one run_id")
+        if len(set(ids)) != len(ids):
+            raise SchemaError("compare received duplicate run_id values")
         results_by_run: dict[str, list[MetricResult]] = {}
         evaluations_by_run: dict[str, list[EvaluationRecord]] = {}
+        executions_by_run: dict[str, list[ExecutionRecord]] = {}
+        manifests_by_run: dict[str, RunManifest] = {}
         for run_id in ids:
-            self.load_manifest(run_id, strict_lock=strict_lock)
+            manifests_by_run[run_id] = self.load_manifest(
+                run_id,
+                strict_lock=strict_lock,
+            )
             results_by_run[run_id] = self.load_metric_results(
                 run_id,
                 strict_lock=strict_lock,
@@ -1331,14 +1949,26 @@ class ExperimentLedger:
                 run_id,
                 strict_lock=strict_lock,
             )
+            executions_by_run[run_id] = self.load_executions(
+                run_id,
+                strict_lock=strict_lock,
+            )
         return _build_comparison(
             ids,
             results_by_run,
             evaluations_by_run=evaluations_by_run,
+            executions_by_run=executions_by_run,
+            manifests_by_run=manifests_by_run,
             registry=registry,
             strict_lock=strict_lock,
             aggregator=aggregator,
             aggregators=aggregators,
+            family=family,
+            contrasts=contrasts,
+            correction=correction,
+            bootstrap_resamples=bootstrap_resamples,
+            bootstrap_seed=bootstrap_seed,
+            metrics=metrics,
         )
 
     def re_eval(
@@ -1760,6 +2390,141 @@ def _build_evaluations(
     return evaluations
 
 
+_CLAIM_SCOPES = ("exploratory", "development_reuse", "confirmatory")
+
+
+def _normalize_manifest_metadata(
+    *,
+    stage_id: str | None,
+    experiment_id: str | None,
+    family_id: str | None,
+    claim_scope: ClaimScope | None,
+    confirmatory_allowed: bool,
+    tags: Sequence[str] | None,
+) -> dict[str, Any]:
+    for label, value in (
+        ("stage_id", stage_id),
+        ("experiment_id", experiment_id),
+        ("family_id", family_id),
+    ):
+        if value is not None and (
+            not isinstance(value, str) or not value.strip()
+        ):
+            raise SchemaError(f"{label} must be a non-empty string or None")
+    if claim_scope is not None and claim_scope not in _CLAIM_SCOPES:
+        raise SchemaError(
+            "claim_scope must be one of exploratory, development_reuse, "
+            f"confirmatory or None; got {claim_scope!r}"
+        )
+    if not isinstance(confirmatory_allowed, bool):
+        raise SchemaError("confirmatory_allowed must be a boolean")
+    if confirmatory_allowed and claim_scope != "confirmatory":
+        raise SchemaError(
+            "confirmatory_allowed=True requires claim_scope='confirmatory'"
+        )
+    if tags is None:
+        normalized_tags: list[str] = []
+    elif isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence):
+        raise SchemaError("tags must be a sequence of non-empty strings")
+    else:
+        normalized_tags = []
+        seen: set[str] = set()
+        for item in tags:
+            if not isinstance(item, str) or not item.strip():
+                raise SchemaError("tags must be a sequence of non-empty strings")
+            if item in seen:
+                raise SchemaError(f"Duplicate manifest tag: {item!r}")
+            seen.add(item)
+            normalized_tags.append(item)
+    return {
+        "stage_id": stage_id,
+        "experiment_id": experiment_id,
+        "family_id": family_id,
+        "claim_scope": claim_scope,
+        "confirmatory_allowed": confirmatory_allowed,
+        "tags": normalized_tags,
+    }
+
+
+def _prepare_eval_target(
+    target: Any,
+    *,
+    test_record: ComponentRecord,
+    registry: ComponentRegistry | None,
+    strict_lock: bool,
+    target_config: Mapping[str, Any] | None,
+    target_ref: ArtifactRef | None,
+) -> tuple[Any, ArtifactRef | None]:
+    if target is None:
+        return None, target_ref
+    kind = getattr(target, "__evalkit_kind__", None)
+    if isinstance(target, (ComponentRecord, ArtifactRef)) or kind is not None:
+        if isinstance(target, ComponentRecord):
+            if target.kind != "target":
+                raise SchemaError(
+                    f"Expected a target component, got {target.kind}; pass a "
+                    "@target builder, target ArtifactRef/ComponentRecord, or a "
+                    "runtime target instance"
+                )
+        elif kind is not None and kind != "target":
+            raise SchemaError(
+                f"Expected a target component, got {kind!r}; use resolve_target "
+                "for target builders and pass runtime target instances directly"
+            )
+        resolved_target, record = resolve_target(
+            target,
+            registry=registry,
+            strict_lock=strict_lock,
+            config=target_config,
+        )
+        if target_ref is not None and not _same_ref(target_ref, record.ref):
+            raise SchemaError(
+                "target_ref does not match the resolved target component: "
+                f"got {target_ref.artifact_id}@{target_ref.version} "
+                f"({target_ref.digest}), resolved to "
+                f"{record.ref.artifact_id}@{record.ref.version} "
+                f"({record.ref.digest})"
+            )
+        return resolved_target, record.ref
+    if (
+        test_record.ref.artifact_id == "target_predict"
+        and test_record.ref.version == "1.0.0"
+        and not callable(getattr(target, "predict", None))
+        and not callable(target)
+    ):
+        raise SchemaError(
+            "Target must expose predict(sample) or be callable; got "
+            f"{type(target).__name__}. Pass a runtime target instance or a "
+            "decorated @target builder."
+        )
+    return target, target_ref
+
+
+def _prepare_existing_run(
+    ledger: ExperimentLedger,
+    run_id: str,
+    *,
+    rerun_failed: bool,
+) -> None:
+    if not rerun_failed:
+        return
+    directory = ledger.run_dir(run_id)
+    if not directory.exists():
+        return
+    if not (directory / "manifest.json").is_file():
+        ledger.prune(run_id, only_failed=True)
+        return
+    health = ledger.run_health(run_id)
+    if health["state"] in ("failed", "corrupt"):
+        ledger.prune(run_id, only_failed=True)
+        return
+    raise SchemaError(
+        f"rerun_failed=True only replaces failed runs; run {run_id!r} is "
+        f"complete (state={health['state']}). Use a new run_id or prune it "
+        "explicitly with ExperimentLedger.prune()/`evalkit prune`."
+    )
+
+
 def _run_one_seed(
     *,
     run_id: str,
@@ -1785,7 +2550,10 @@ def _run_one_seed(
     dataset_config: dict[str, Any] | None,
     target_config: dict[str, Any] | None,
     resources: Sequence[ResourceRef],
+    manifest_metadata: Mapping[str, Any] | None = None,
+    rerun_failed: bool = False,
 ) -> EvalRunResult:
+    _prepare_existing_run(ledger, run_id, rerun_failed=rerun_failed)
     manifest = RunManifest(
         run_id=run_id,
         created_at=datetime.now(UTC),
@@ -1809,6 +2577,7 @@ def _run_one_seed(
         dataset_config=dataset_config,
         target_config=target_config,
         resources=list(resources),
+        **dict(manifest_metadata or {}),
     )
     manifest = ledger.save_manifest(manifest)
     run_kwargs: dict[str, Any] = {}
@@ -1913,6 +2682,13 @@ def eval_run(
     target_ref: ArtifactRef | None = None,
     aggregator: Any = None,
     aggregators: Any = None,
+    stage_id: str | None = None,
+    experiment_id: str | None = None,
+    family_id: str | None = None,
+    claim_scope: ClaimScope | None = None,
+    confirmatory_allowed: bool = False,
+    tags: Sequence[str] | None = None,
+    rerun_failed: bool = False,
 ) -> EvalRunResult:
     if seed is not None and seeds is not None:
         raise SchemaError("Provide either seed or seeds, not both")
@@ -1931,6 +2707,16 @@ def eval_run(
     active_ledger = ledger if ledger is not None else ExperimentLedger()
     if run_id is not None:
         active_ledger._validate_run_id(run_id)
+    if rerun_failed and run_id is None:
+        raise SchemaError("rerun_failed requires an explicit run_id")
+    manifest_metadata = _normalize_manifest_metadata(
+        stage_id=stage_id,
+        experiment_id=experiment_id,
+        family_id=family_id,
+        claim_scope=claim_scope,
+        confirmatory_allowed=confirmatory_allowed,
+        tags=tags,
+    )
     normalized_dataset_config = normalize_runtime_config(
         dataset_config,
         label="dataset_config",
@@ -1943,7 +2729,22 @@ def eval_run(
         resources,
         base_dir=resource_base_dir,
     )
-
+    if target_ref is not None and not isinstance(target_ref, ArtifactRef):
+        raise SchemaError("target_ref must be an ArtifactRef or None")
+    test_record = resolve_component(
+        test,
+        expected_kind="test",
+        registry=registry,
+        strict_lock=strict_lock,
+    )
+    target, target_ref = _prepare_eval_target(
+        target,
+        test_record=test_record,
+        registry=registry,
+        strict_lock=strict_lock,
+        target_config=normalized_target_config,
+        target_ref=target_ref,
+    )
     dataset_record = resolve_component(
         dataset,
         expected_kind="dataset",
@@ -1957,12 +2758,6 @@ def eval_run(
     )
     samples = normalize_samples(raw_samples)
     content_digest = dataset_content_digest(samples)
-    test_record = resolve_component(
-        test,
-        expected_kind="test",
-        registry=registry,
-        strict_lock=strict_lock,
-    )
     evaluator_records = _normalize_evaluators(
         evaluators,
         evaluator,
@@ -2005,8 +2800,6 @@ def eval_run(
 
     if runner is not None and runtime is not None:
         raise SchemaError("Provide either runner or runtime, not both")
-    if target_ref is not None and not isinstance(target_ref, ArtifactRef):
-        raise SchemaError("target_ref must be an ArtifactRef or None")
     if runner is None:
         selected_runtime = runtime or "local"
         if selected_runtime not in ("local", "mp"):
@@ -2065,6 +2858,8 @@ def eval_run(
             dataset_config=normalized_dataset_config,
             target_config=normalized_target_config,
             resources=resolved_resources,
+            manifest_metadata=manifest_metadata,
+            rerun_failed=rerun_failed,
         )
         results.append(result)
     if len(results) == 1:
@@ -2210,6 +3005,12 @@ def compare(
     registry: ComponentRegistry | None = None,
     aggregator: Any = None,
     aggregators: Any = None,
+    family: str | None = None,
+    contrasts: Any = None,
+    correction: str = "holm",
+    bootstrap_resamples: int = 2000,
+    bootstrap_seed: int = 42,
+    metrics: Sequence[str] | None = None,
 ) -> ComparisonResult:
     active_ledger = ledger if ledger is not None else ExperimentLedger()
     return active_ledger.compare(
@@ -2218,6 +3019,46 @@ def compare(
         registry=registry,
         aggregator=aggregator,
         aggregators=aggregators,
+        family=family,
+        contrasts=contrasts,
+        correction=correction,
+        bootstrap_resamples=bootstrap_resamples,
+        bootstrap_seed=bootstrap_seed,
+        metrics=metrics,
+    )
+
+
+def compare_family(
+    run_ids: Sequence[str] | str,
+    *,
+    contrasts: Any = None,
+    family: str = "family",
+    correction: str = "holm",
+    ledger: ExperimentLedger | None = None,
+    strict_lock: bool = False,
+    registry: ComponentRegistry | None = None,
+    aggregator: Any = None,
+    aggregators: Any = None,
+    bootstrap_resamples: int = 2000,
+    bootstrap_seed: int = 42,
+    metrics: Sequence[str] | None = None,
+) -> ComparisonResult:
+    """Compare runs as a declared family with paired statistics and p adjustment."""
+    if family is None or not str(family).strip():
+        raise SchemaError("compare_family requires a non-empty family name")
+    return compare(
+        run_ids,
+        ledger=ledger,
+        strict_lock=strict_lock,
+        registry=registry,
+        aggregator=aggregator,
+        aggregators=aggregators,
+        family=str(family),
+        contrasts=contrasts,
+        correction=correction,
+        bootstrap_resamples=bootstrap_resamples,
+        bootstrap_seed=bootstrap_seed,
+        metrics=metrics,
     )
 
 
@@ -2227,6 +3068,7 @@ __all__ = [
     "ExperimentLedger",
     "MetricComparison",
     "compare",
+    "compare_family",
     "eval_run",
     "re_eval",
 ]
