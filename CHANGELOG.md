@@ -4,6 +4,27 @@ All notable changes to `evalkit-core` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.4] - 2026-12-23
+
+### Added
+
+- Top-level `evalkit --version` prints `evalkit <version>` and exits 0
+  without requiring a subcommand, so environment checks and lock-version
+  mismatches can be diagnosed directly.
+
+### Changed
+
+- `evalkit run --summary-only` and `evalkit re-eval --summary-only` now emit a
+  compact payload: per-run `scores`/`details`, paired `sample_ids`, and
+  `metric_summary` `details` are omitted; top-level `report`/`reports` and the
+  embedded `summary.report` are not duplicated. Full report artifacts remain at
+  `report_path`; non-`--summary-only` output is unchanged.
+- `register_components` now emits one `DeprecationWarning` per registry when
+  the built-in `target_predict` test is already registered before the call
+  (for example from a manual `register_builtin_target_test()` invocation),
+  telling plugin authors to remove the redundant call or pass
+  `include_builtin=False`.
+
 ## [1.2.3] - 2026-12-22
 
 ### Added

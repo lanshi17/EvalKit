@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import warnings
 from collections.abc import Iterable
 from types import ModuleType
 from typing import Any
+from weakref import WeakSet
 
 from .contracts import ArtifactRef
 from .errors import SchemaError
@@ -16,7 +18,24 @@ from .registry import (
     ComponentRegistry,
     default_registry,
 )
-from .targets import register_builtin_target_test
+from .targets import builtin_target_test_ref, register_builtin_target_test
+
+_WARNED_BUILTIN_DUPLICATES: WeakSet[ComponentRegistry] = WeakSet()
+_BULK_BUILTIN_REGISTRIES: WeakSet[ComponentRegistry] = WeakSet()
+
+
+def _warn_duplicate_builtin(registry: ComponentRegistry) -> None:
+    if registry in _WARNED_BUILTIN_DUPLICATES:
+        return
+    _WARNED_BUILTIN_DUPLICATES.add(registry)
+    warnings.warn(
+        "register_components() already registers the built-in target_predict "
+        "test by default; it was already registered on this registry, so a "
+        "manual register_builtin_target_test() call is redundant. Remove the "
+        "manual call or pass include_builtin=False to silence this warning.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 def _component_from_object(value: Any) -> ComponentRecord | None:
@@ -109,7 +128,14 @@ def register_components(
     registered: list[ComponentRecord] = []
     seen: set[tuple[str, str, str]] = set()
     if include_builtin:
+        builtin_ref = builtin_target_test_ref()
+        if (builtin_ref.artifact_id, builtin_ref.version) in active:
+            if active not in _BULK_BUILTIN_REGISTRIES:
+                _warn_duplicate_builtin(active)
+        else:
+            _BULK_BUILTIN_REGISTRIES.discard(active)
         builtin_ref = register_builtin_target_test(active)
+        _BULK_BUILTIN_REGISTRIES.add(active)
         builtin_record = active.resolve_ref(
             builtin_ref,
             kind="test",

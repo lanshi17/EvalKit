@@ -290,7 +290,7 @@ judge_config:
 - 多 seed 统计区间：`ComparisonResult` / `MetricComparison` 在 `mean`、`std`、`ok_count`、`skipped_count` 之外提供 `ci95_low`/`ci95_high`；t 分布 1..30 自由度使用精确查表，>30 使用 Cornish-Fisher 一阶近似。
 - Slurm 集群适配（runtime_slurm）：封装 `sbatch` / `squeue` / `scancel` 与 Job Array 状态机，业务插件不直接依赖 Slurm API。
 - Runner 超时语义：`LocalRunner` 使用 daemon 线程，超时只记录 `status="timeout"`，不保证取消后台线程副作用；需要硬超时/隔离时使用 `MultiprocessingRunner`。
-- CLI 脚本与 target 解析：`--script` 所在目录自动加入 `sys.path`；`--config`（JSON 文件或字符串）注入脚本 global `CONFIG`、环境变量 `EVALKIT_CLI_CONFIG`（canonical JSON）以及 `build_target(config)`/`@target` 工厂；`--plugin my_project` 可按前缀选择唯一 target 组件，`--target`/`--target-version` 可显式选择；Benchmark 的 `target` ref 优先于 CLI 覆盖；legacy 脚本命名空间 target 在未指定 plugin/显式 target 时保持兼容；`--timeout-s` 为逐样本执行设置超时并纳入 runtime config digest；`verify` 始终执行 strict lock 且接受显式 `--strict-lock`；`--summary-only` 省略逐样本 `metric_results`，保留 `metric_summary` 与 `report_path`。
+- CLI 脚本与 target 解析：`--script` 所在目录自动加入 `sys.path`；`--config`（JSON 文件或字符串）注入脚本 global `CONFIG`、环境变量 `EVALKIT_CLI_CONFIG`（canonical JSON）以及 `build_target(config)`/`@target` 工厂；`--plugin my_project` 可按前缀选择唯一 target 组件，`--target`/`--target-version` 可显式选择；Benchmark 的 `target` ref 优先于 CLI 覆盖；legacy 脚本命名空间 target 在未指定 plugin/显式 target 时保持兼容；`--timeout-s` 为逐样本执行设置超时并纳入 runtime config digest；`verify` 始终执行 strict lock 且接受显式 `--strict-lock`；顶层 `--version` 输出 `evalkit <version>`；`--summary-only` 省略逐样本 `metric_results`、per-run `scores`/`details`、paired `sample_ids`、`metric_summary` `details` 与重复 report 块，保留 `metric_summary` 与 `report_path`。
 
 ## 6. Coding Agent 分阶段开发顺序与验收门禁
 

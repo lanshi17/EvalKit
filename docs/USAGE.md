@@ -125,7 +125,7 @@ target = MyRagTarget()
 - `--seeds` 支持空格或逗号分隔，也支持 `--seed` 单值；多 seed 会生成多个 run id，例如 `rag-e2e-seed-42`、`rag-e2e-seed-2026`。
 - `--concurrency` 控制本地 runner 并发度；`--runtime mp` 可切换 `MultiprocessingRunner`（需可序列化的组件/目标）。
 - `--strict-lock` 会拒绝隐式 `latest` 解析，并强制校验组件 digest。
-- CLI 成功时向 stdout 输出 JSON（含 `run_id`、`run_ids`、`manifest`、`manifest_path`、`summary`、`seed_consumed`、`metric_summary`、`metric_error_count`、`metric_results`、`report`、`reports`、`report_path`）；`--summary-only` 会省略逐样本 `metric_results`，只保留按 metric 的 `metric_summary`（含 `status`/`ok_count`/`skipped_count`/`error_count`/`value`/`aggregation`/`direction`）与落盘 `report_path`。**stdout 专用于 JSON**：脚本/target/工厂打印到 stdout 的诊断信息会被重定向到 stderr，因此可以直接 `json.loads`；所有支持 JSON 输出的命令还接受 `--output FILE` 原子写出同一份 JSON（stdout 仍输出）。错误向 stderr 输出 JSON 并返回非零退出码；存在 `error` metric 时 `run`/`re-eval` 默认返回非零并以 `status="error"` 输出，需显式 `--allow-metric-errors` 放行。多 seed 时顶层 `run_id`/`manifest`/`summary`/`report`/`report_path` 指向首个（主）seed run，全部 seed 结果在 `run_ids` 与 `reports` 中；读取多 seed 结果应遍历 `run_ids`/`reports`，不要只看顶层 `report_path`。`summary`/顶层 `seed_consumed` 表示 test/adapter 是否接受并消费 seed；未接受 `seed`/`sample_seed` 参数时为 `false`。
+- CLI 成功时向 stdout 输出 JSON（含 `run_id`、`run_ids`、`manifest`、`manifest_path`、`summary`、`seed_consumed`、`metric_summary`、`metric_error_count`、`metric_results`、`report`、`reports`、`report_path`）；`--summary-only` 输出紧凑载荷：省略逐样本 `metric_results`、per-run `scores`/`details`、paired `sample_ids`、`metric_summary` 的 `details` 以及顶层 `report`/`reports` 与内嵌 `summary.report`，保留按 metric 的 `metric_summary`（含 `status`/`ok_count`/`skipped_count`/`error_count`/`value`/`aggregation`/`direction`）与落盘 `report_path`；完整报告仍可从 `report_path` 读取。顶层 `evalkit --version` 输出 `evalkit <version>`。**stdout 专用于 JSON**：脚本/target/工厂打印到 stdout 的诊断信息会被重定向到 stderr，因此可以直接 `json.loads`；所有支持 JSON 输出的命令还接受 `--output FILE` 原子写出同一份 JSON（stdout 仍输出）。错误向 stderr 输出 JSON 并返回非零退出码；存在 `error` metric 时 `run`/`re-eval` 默认返回非零并以 `status="error"` 输出，需显式 `--allow-metric-errors` 放行。多 seed 时顶层 `run_id`/`manifest`/`summary`/`report`/`report_path` 指向首个（主）seed run，全部 seed 结果在 `run_ids` 与 `reports` 中；读取多 seed 结果应遍历 `run_ids`/`reports`，不要只看顶层 `report_path`。`summary`/顶层 `seed_consumed` 表示 test/adapter 是否接受并消费 seed；未接受 `seed`/`sample_seed` 参数时为 `false`。
 
 ### 2.1 CLI 脚本契约
 
@@ -979,7 +979,7 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
 | `evalkit init` | `[path]`, `--name`, `--force` | 生成项目清单、解耦的 `configs/{data,target,runtime,scoring}.yaml`、`pyproject.toml`、`src/<package>/` 插件包、`<project>/datasets/{raw,processed,golden,manifests}`、`<project>/reports/`、`<project>/outputs/`、`<project>/docs/index.md`、`<project>/scripts/README.md` 与 `<project>/tests/test_project.py`；默认拒绝覆盖已存在文件 |
-| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--project`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--resource-base-dir`, `--summary-only`, `--allow-metric-errors`, `--rerun-failed`, `--output-dir`, `--output`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；stdout 仅 JSON（组件诊断转 stderr），`--output FILE` 写 JSON；`--project` 从解耦配置加载默认值（与 `--benchmark` 互斥）；target 可由插件/Benchmark ref/脚本解析；`--config` 作为 dataset/target 运行时配置覆盖声明值；`--resource-base-dir` 指定锁定资源基准目录；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出；`--rerun-failed` 需配合显式 `--run-id` 仅替换 failed/corrupt run |
+| `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--project`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--resource-base-dir`, `--summary-only`, `--allow-metric-errors`, `--rerun-failed`, `--output-dir`, `--output`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；stdout 仅 JSON（组件诊断转 stderr），`--output FILE` 写 JSON；`--project` 从解耦配置加载默认值（与 `--benchmark` 互斥）；target 可由插件/Benchmark ref/脚本解析；`--config` 作为 dataset/target 运行时配置覆盖声明值；`--summary-only` 去除 per-run `scores`/`details`、paired `sample_ids`、`metric_summary` `details` 与重复 report 块；`--resource-base-dir` 指定锁定资源基准目录；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出；`--rerun-failed` 需配合显式 `--run-id` 仅替换 failed/corrupt run |
 | `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--project`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--output` | 零推理重评分并写入新 run/Report；`--project` 复用项目 script/output_dir 与 scoring 默认值 |
 | `evalkit compare` | `run_ids...`, `--strict-lock`, `--script`, `--project`, `--config`, `--aggregator`/`--aggregator-version`, `--family`, `--correction`, `--contrast`, `--bootstrap-resamples`, `--bootstrap-seed`, `--output-dir`, `--output` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation`、两 run 的 `paired`，以及声明 family/contrast 时的 raw/Holm/BH p 值；`--project` 复用项目上下文 |
 | `evalkit verify` | `run_id`, `--script`, `--project`, `--config`, `--strict-lock`, `--allow-unresolved`, `--allow-metric-errors`, `--allow-missing-integrity`, `--resource-base-dir`, `--output-dir`, `--output` | 始终执行严格校验（接受显式 `--strict-lock`）：Manifest/ArtifactRef/样本指纹/组件解析/文件完整性/锁定资源摘要；通常需 `--script`/插件定义，`--project` 可提供 script/output_dir，离线核验用 `--allow-unresolved`；缺失/不可读 `integrity.json` 默认返回非零，显式 `--allow-missing-integrity` 降级告警并输出 `integrity_checked: false` |
@@ -988,6 +988,7 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 | `evalkit lock` | `--benchmark`, `--output`, `--check`, `--write`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 从 registry 补齐缺失组件 digest、从基准目录计算缺失资源 digest，校验 BenchmarkSpec；`--check` 与现有文件不一致返回非零 `StaleBenchmarkLock`；默认仅输出预览，写文件需 `--output` 或 `--write` |
 | `evalkit validate` | `--benchmark`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 解析全部 refs/digests 与 resources，仅求值 dataset（`--config` 覆盖 runtime dataset config）报告样本数与内容摘要，不执行 target |
 | `evalkit components` | `list|describe [ID]`, `--kind`, `--version`, `--plugin`, `--script`, `--config` | 枚举/描述 registry 组件（含自动注册的内置 `target_predict`） |
+| `evalkit --version` | 顶层选项 | 输出 `evalkit <version>` 并退出 0，无需子命令 |
 
 `--output-dir` 默认 `.evalkit/runs`；`--project` 模式下默认取 `runtime.yaml` 的 `output_dir`（相对项目根目录）。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
 
@@ -1104,6 +1105,13 @@ python3 scripts/secrets-scan.py --range origin/master..HEAD
 - `@metric`/`@evaluator`/`@aggregator` 声明 `resources=` 时组件 digest 改变（资源 ref 排序后并入 digest），新运行会把资源写入 `RunManifest.resources`；未声明资源的组件 digest 不变。
 - 新增公开 API：`AggregatorRecord`、`EmptyPolicy`、`ZeroDenominatorPolicy`、`ResourceResolver`、`collect_components`、`register_components`、`ContentAddressedStore`、`HttpTarget`、`RemoteTargetError`；CLI 新增 `lock`/`validate`/`components` 与 `--max-retries`/`--retry-backoff-s`。
 - 设计记录见 [ADR-008](adr/ADR-008-rich-aggregation-resources-governance.md)。
+
+#### 1.2.3 → 1.2.4 新特性与兼容说明
+
+- `evalkit --version` 现可直接输出 `evalkit <version>`，无需子命令。
+- `run`/`re-eval --summary-only` 输出更紧凑：去除 per-run `scores`/`details`、paired `sample_ids`、`metric_summary` 的 `details`、顶层 `report`/`reports` 与内嵌 `summary.report`；完整报告仍从 `report_path` 读取。未使用 `--summary-only` 时输出形状不变。
+- `register_components` 若发现内置 `target_predict` 在调用前已被注册（如插件仍手动调用 `register_builtin_target_test()`），每个 registry 发出一次 `DeprecationWarning`；请移除手动调用或传 `include_builtin=False`。
+- 设计记录见 [ADR-010](adr/ADR-010-compact-summary-version-and-discovery-warning.md)。
 
 #### 1.2.2 → 1.2.3 新特性与兼容说明
 

@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from evalkit import __version__
 from evalkit.cli.init_templates import project_template
 from evalkit.core import (
     ArtifactRef,
@@ -455,7 +456,15 @@ def _metric_error_count(
     return count
 
 
-def _metric_summary(report: Any) -> dict[str, Any]:
+_SUMMARY_PER_RUN_OMIT = frozenset({"scores", "details"})
+_SUMMARY_PAIRED_OMIT = frozenset({"sample_ids"})
+
+
+def _metric_summary(
+    report: Any,
+    *,
+    include_details: bool = True,
+) -> dict[str, Any]:
     if report is None:
         return {}
     ids = [item.metric_ref.artifact_id for item in report.metrics]
@@ -467,7 +476,7 @@ def _metric_summary(report: Any) -> dict[str, Any]:
             if ids.count(metric_id) == 1
             else f"{metric_id}@{item.metric_ref.version}"
         )
-        summary[key] = {
+        entry: dict[str, Any] = {
             "version": item.metric_ref.version,
             "status": item.status,
             "value": item.value,
@@ -477,9 +486,58 @@ def _metric_summary(report: Any) -> dict[str, Any]:
             "ok_count": item.ok_count,
             "skipped_count": item.skipped_count,
             "error_count": item.error_count,
-            "details": item.details,
         }
+        if include_details:
+            entry["details"] = item.details
+        summary[key] = entry
     return summary
+
+
+def _compact_comparison_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop per-sample payloads and duplicated report blocks for --summary-only."""
+
+    compact = {
+        key: value
+        for key, value in summary.items()
+        if key != "report"
+    }
+    metrics = compact.get("metrics")
+    if isinstance(metrics, Mapping):
+        compact["metrics"] = {
+            name: _compact_comparison_metric(metric)
+            for name, metric in metrics.items()
+        }
+    return compact
+
+
+def _compact_comparison_metric(metric: Any) -> Any:
+    if not isinstance(metric, Mapping):
+        return metric
+    compact = dict(metric)
+    per_run = compact.get("per_run")
+    if isinstance(per_run, Mapping):
+        compact["per_run"] = {
+            run_id: _compact_per_run_entry(entry)
+            for run_id, entry in per_run.items()
+        }
+    paired = compact.get("paired")
+    if isinstance(paired, Mapping):
+        compact["paired"] = {
+            key: value
+            for key, value in paired.items()
+            if key not in _SUMMARY_PAIRED_OMIT
+        }
+    return compact
+
+
+def _compact_per_run_entry(entry: Any) -> Any:
+    if not isinstance(entry, Mapping):
+        return entry
+    return {
+        key: value
+        for key, value in entry.items()
+        if key not in _SUMMARY_PER_RUN_OMIT
+    }
 
 
 def _select_aggregator(
@@ -893,6 +951,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         _metric_error_count(item.metric_results, item.report)
         for item in runs
     )
+    summary_payload = result.summary()
+    if summary_only:
+        summary_payload = _compact_comparison_summary(summary_payload)
     payload: dict[str, Any] = {
         "status": "error" if metric_error_count and not allow_metric_errors else "ok",
         "command": "run",
@@ -902,23 +963,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "manifest_path": str(
             ledger.run_dir(result.run_id) / "manifest.json"
         ),
-        "summary": result.summary(),
+        "summary": summary_payload,
         "seed_consumed": bool(getattr(result, "seed_consumed", False)),
-        "metric_summary": _metric_summary(result.report),
-        "metric_error_count": metric_error_count,
-        "report": (
-            result.report.model_dump(mode="json")
-            if result.report is not None
-            else None
+        "metric_summary": _metric_summary(
+            result.report,
+            include_details=not summary_only,
         ),
-        "reports": [
-            item.report.model_dump(mode="json")
-            for item in (result.runs or (result,))
-            if item.report is not None
-        ],
+        "metric_error_count": metric_error_count,
         "report_path": str(ledger.report_path(result.run_id)),
     }
     if not summary_only:
+        payload["report"] = (
+            result.report.model_dump(mode="json")
+            if result.report is not None
+            else None
+        )
+        payload["reports"] = [
+            item.report.model_dump(mode="json")
+            for item in (result.runs or (result,))
+            if item.report is not None
+        ]
         payload["metric_results"] = [
             item.model_dump(mode="json") for item in result.metric_results
         ]
@@ -1096,6 +1160,10 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
                 os.environ["EVALKIT_CLI_MODE"] = previous_mode
     metric_error_count = _metric_error_count(result.metric_results, result.report)
     allow_metric_errors = bool(getattr(args, "allow_metric_errors", False))
+    summary_only = bool(getattr(args, "summary_only", False))
+    summary_payload = result.summary()
+    if summary_only:
+        summary_payload = _compact_comparison_summary(summary_payload)
     payload = {
         "status": "error" if metric_error_count and not allow_metric_errors else "ok",
         "command": "re-eval",
@@ -1105,18 +1173,21 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
         "manifest_path": str(
             ledger.run_dir(result.run_id) / "manifest.json"
         ),
-        "summary": result.summary(),
+        "summary": summary_payload,
         "seed_consumed": bool(getattr(result, "seed_consumed", False)),
-        "metric_summary": _metric_summary(result.report),
+        "metric_summary": _metric_summary(
+            result.report,
+            include_details=not summary_only,
+        ),
         "metric_error_count": metric_error_count,
-        "report": (
+        "report_path": str(ledger.report_path(result.run_id)),
+    }
+    if not summary_only:
+        payload["report"] = (
             result.report.model_dump(mode="json")
             if result.report is not None
             else None
-        ),
-        "report_path": str(ledger.report_path(result.run_id)),
-    }
-    if not bool(getattr(args, "summary_only", False)):
+        )
         payload["metric_results"] = [
             item.model_dump(mode="json") for item in result.metric_results
         ]
@@ -2810,6 +2881,11 @@ def _add_slurm_options(parser: argparse.ArgumentParser) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evalkit")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     init_parser = subparsers.add_parser("init")
