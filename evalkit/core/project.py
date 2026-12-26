@@ -10,6 +10,7 @@ Section values may be a path to a YAML/JSON document or an inline mapping.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -19,8 +20,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from .contracts import ResourceRef
 from .errors import SchemaError
+from .paths import project_variables
 
 PROJECT_SCHEMA_VERSION = "1.0.0"
+_PLACEHOLDER_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
 
 
 class _FrozenStrictModel(BaseModel):
@@ -164,21 +167,43 @@ def _read_document(path: Path) -> dict[str, Any]:
     return dict(payload)
 
 
+def _interpolate(value: Any, variables: Mapping[str, str]) -> Any:
+    if isinstance(value, str):
+        def replace(match: re.Match[str]) -> str:
+            name = match.group(1)
+            return variables.get(name, match.group(0))
+
+        return _PLACEHOLDER_RE.sub(replace, value)
+    if isinstance(value, Mapping):
+        return {
+            key: _interpolate(item, variables)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_interpolate(item, variables) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_interpolate(item, variables) for item in value)
+    return value
+
+
 def _resolve_section(
     raw: str | Mapping[str, Any] | None,
     model: type[_FrozenStrictModel],
     *,
     base_dir: Path,
     label: str,
+    variables: Mapping[str, str],
 ) -> Any:
     if raw is None:
         payload: dict[str, Any] = {}
     elif isinstance(raw, str):
-        payload = _read_document(base_dir / raw)
+        rendered = _interpolate(raw, variables)
+        payload = _read_document(base_dir / rendered)
     elif isinstance(raw, Mapping):
         payload = dict(raw)
     else:  # pragma: no cover - ProjectManifest already rejects other types
         raise SchemaError(f"{label} config must be a path or mapping")
+    payload = _interpolate(payload, variables)
     try:
         return model.model_validate(payload)
     except ValidationError as exc:
@@ -202,6 +227,8 @@ def load_project(
             "Project source must be a path or mapping, "
             f"got {type(source).__name__}"
         )
+    variables = project_variables(base_dir)
+    manifest_payload = _interpolate(manifest_payload, variables)
     try:
         manifest = ProjectManifest.model_validate(manifest_payload)
     except ValidationError as exc:
@@ -216,16 +243,32 @@ def load_project(
         test=manifest.test,
         test_version=manifest.test_version,
         data=_resolve_section(
-            manifest.data, DataSection, base_dir=base_dir, label="data"
+            manifest.data,
+            DataSection,
+            base_dir=base_dir,
+            label="data",
+            variables=variables,
         ),
         target=_resolve_section(
-            manifest.target, TargetSection, base_dir=base_dir, label="target"
+            manifest.target,
+            TargetSection,
+            base_dir=base_dir,
+            label="target",
+            variables=variables,
         ),
         runtime=_resolve_section(
-            manifest.runtime, RuntimeSection, base_dir=base_dir, label="runtime"
+            manifest.runtime,
+            RuntimeSection,
+            base_dir=base_dir,
+            label="runtime",
+            variables=variables,
         ),
         scoring=_resolve_section(
-            manifest.scoring, ScoringSection, base_dir=base_dir, label="scoring"
+            manifest.scoring,
+            ScoringSection,
+            base_dir=base_dir,
+            label="scoring",
+            variables=variables,
         ),
         root=base_dir,
     )

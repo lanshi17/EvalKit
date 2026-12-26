@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import runpy
+import shutil
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -17,17 +18,22 @@ from evalkit import __version__
 from evalkit.cli.init_templates import project_template
 from evalkit.core import (
     ArtifactRef,
+    BenchmarkSpec,
     COMPONENT_KINDS,
     ComponentRecord,
     ComponentRegistry,
     DataSection,
+    DigestMismatchError,
     ExperimentLedger,
     LocalRunner,
     MultiprocessingRunner,
     ProjectConfig,
+    ResourceFile,
+    ResourceRef,
     RuntimeSection,
     ScoringSection,
     TargetSection,
+    build_resource_set,
     call_target_builder,
     canonical_json,
     dataset_content_digest,
@@ -38,7 +44,19 @@ from evalkit.core import (
     register_builtin_target_test,
     resolve_target,
     run_benchmark,
+    sha256_file,
     sha256_obj,
+    project_context,
+    project_paths,
+)
+from evalkit.core.project_checks import (
+    check_project_config_paths,
+    check_project_gitignore,
+    check_project_layout,
+    detect_legacy_directories,
+    diagnostic,
+    discover_benchmark_files,
+    migration_suggestions,
 )
 from evalkit.core.factories import call_factory
 from evalkit.core.errors import EvalKitError
@@ -194,7 +212,14 @@ def _build_registry(
             and callable(value)
         ):
             metadata = getattr(value, "__evalkit_metadata__", None) or {}
-            registry.register(kind, ref, value, metadata=dict(metadata))
+            record = registry.register(kind, ref, value, metadata=dict(metadata))
+            for alias in metadata.get("aliases") or ():
+                if (
+                    isinstance(alias, (list, tuple))
+                    and len(alias) == 2
+                    and all(isinstance(part, str) for part in alias)
+                ):
+                    registry.register_alias(alias[0], alias[1], record)
             script_components.add((kind, ref.artifact_id, ref.version))
     return registry, namespace, script_components
 
@@ -631,6 +656,19 @@ def _project_from_args(args: argparse.Namespace) -> ProjectConfig | None:
     return load_project(raw)
 
 
+def _enter_project_context(project: ProjectConfig | None) -> Any:
+    if project is None:
+        return None
+    manager = project_context(project.root)
+    manager.__enter__()
+    return manager
+
+
+def _exit_project_context(manager: Any) -> None:
+    if manager is not None:
+        manager.__exit__(None, None, None)
+
+
 def _project_path(project: ProjectConfig, value: str) -> str:
     path = Path(value)
     if not path.is_absolute():
@@ -694,7 +732,7 @@ def _apply_project_defaults(
         args.aggregator = project.scoring.aggregator
     if args.aggregator_version is None:
         args.aggregator_version = project.scoring.aggregator_version
-    if getattr(args, "resource_base_dir", None) is None and project.data.resources:
+    if getattr(args, "resource_base_dir", None) is None:
         args.resource_base_dir = str(project.root)
 
 
@@ -714,7 +752,7 @@ def _apply_common_project_context(
         args.plugin = project.plugin
     if getattr(args, "output_dir", None) is None:
         args.output_dir = _project_path(project, project.runtime.output_dir)
-    if getattr(args, "resource_base_dir", None) is None and project.data.resources:
+    if getattr(args, "resource_base_dir", None) is None:
         args.resource_base_dir = str(project.root)
     if include_scoring_defaults:
         if getattr(args, "evaluator", None) is None and project.scoring.evaluator:
@@ -737,6 +775,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
         raise CliError(f"Init path is not a directory: {root}")
     name = getattr(args, "name", None) or root.resolve().name or "evalkit-project"
     force = bool(getattr(args, "force", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    adopt_existing = bool(getattr(args, "adopt_existing", False))
     files = project_template(name)
     blocked = sorted(
         item.path
@@ -750,26 +790,44 @@ def _cmd_init(args: argparse.Namespace) -> int:
     conflicts = sorted(
         item.path for item in files if (root / item.path).exists()
     )
-    if conflicts and not force:
+    if conflicts and not force and not adopt_existing and not dry_run:
         raise CliError(
             "Refusing to overwrite existing files (pass --force): "
             + ", ".join(conflicts)
         )
     written: list[str] = []
+    would_write: list[str] = []
+    skipped: list[str] = []
     for item in files:
         destination = root / item.path
+        exists = destination.exists()
+        if dry_run:
+            if exists and not force:
+                skipped.append(item.path)
+            else:
+                would_write.append(item.path)
+            continue
+        if exists and adopt_existing and not force:
+            skipped.append(item.path)
+            continue
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(item.content, encoding="utf-8")
         written.append(item.path)
-    _emit(
-        {
-            "status": "ok",
-            "command": "init",
-            "path": str(root.resolve()),
-            "name": name,
-            "files": written,
-        }
-    )
+    migration = migration_suggestions(root)
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "command": "init",
+        "path": str(root.resolve()),
+        "name": name,
+        "files": written,
+        "skipped": skipped,
+        "dry_run": dry_run,
+        "migration": migration,
+    }
+    if dry_run:
+        payload["would_write"] = would_write
+        payload["conflicts"] = conflicts
+    _emit(payload)
     return 0
 
 
@@ -804,6 +862,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             sort_keys=True,
             separators=(",", ":"),
         )
+    project_context_manager = _enter_project_context(project)
     try:
         registry, namespace, script_components = _build_registry(
             script=args.script,
@@ -944,6 +1003,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 os.environ.pop("EVALKIT_CLI_CONFIG", None)
             else:
                 os.environ["EVALKIT_CLI_CONFIG"] = previous_config
+        _exit_project_context(project_context_manager)
     summary_only = bool(getattr(args, "summary_only", False))
     allow_metric_errors = bool(getattr(args, "allow_metric_errors", False))
     runs = result.runs or (result,)
@@ -971,7 +1031,32 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ),
         "metric_error_count": metric_error_count,
         "report_path": str(ledger.report_path(result.run_id)),
+        "preflight": {
+            "dataset": result.manifest.dataset.model_dump(mode="json"),
+            "dataset_content_digest": result.manifest.dataset_content_digest,
+            "dataset_config": result.manifest.dataset_config,
+            "target": (
+                result.manifest.target.model_dump(mode="json")
+                if result.manifest.target is not None
+                else None
+            ),
+            "target_config": result.manifest.target_config,
+            "project_root": str(project.root) if project is not None else None,
+        },
     }
+    preflight_root = (
+        project.root
+        if project is not None
+        else Path(getattr(args, "resource_base_dir", None) or Path.cwd()).resolve()
+    )
+    _preflight_diagnostics, resolved_paths = check_project_config_paths(
+        preflight_root,
+        {
+            "data": result.manifest.dataset_config,
+            "target": result.manifest.target_config,
+        },
+    )
+    payload["preflight"]["resolved_paths"] = resolved_paths
     if not summary_only:
         payload["report"] = (
             result.report.model_dump(mode="json")
@@ -1129,6 +1214,7 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
     ledger = ExperimentLedger(output_dir)
     domain_mode = _domain_mode(args.mode)
     previous_mode = os.environ.get("EVALKIT_CLI_MODE")
+    project_context_manager = _enter_project_context(project)
     if domain_mode is not None:
         os.environ["EVALKIT_CLI_MODE"] = domain_mode
     try:
@@ -1158,6 +1244,7 @@ def _cmd_re_eval(args: argparse.Namespace) -> int:
                 os.environ.pop("EVALKIT_CLI_MODE", None)
             else:
                 os.environ["EVALKIT_CLI_MODE"] = previous_mode
+        _exit_project_context(project_context_manager)
     metric_error_count = _metric_error_count(result.metric_results, result.report)
     allow_metric_errors = bool(getattr(args, "allow_metric_errors", False))
     summary_only = bool(getattr(args, "summary_only", False))
@@ -1231,27 +1318,31 @@ def _parse_cli_contrasts(raw: Sequence[str] | None) -> Any:
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
-    _apply_common_project_context(args, include_scoring_defaults=True)
+    project = _apply_common_project_context(args, include_scoring_defaults=True)
     output_dir = Path(args.output_dir)
     ledger = ExperimentLedger(output_dir)
-    registry, _namespace, _script_components = _build_registry(
-        script=args.script,
-        config=_parse_json_object(getattr(args, "config", None), "config"),
-    )
-    aggregator_record = _select_aggregator(args, registry)
-    comparison = ledger.compare(
-        list(args.run_ids),
-        strict_lock=args.strict_lock,
-        registry=registry,
-        aggregator=(
-            aggregator_record.ref if aggregator_record is not None else None
-        ),
-        family=getattr(args, "family", None),
-        contrasts=_parse_cli_contrasts(getattr(args, "contrast", None)),
-        correction=getattr(args, "correction", "holm"),
-        bootstrap_resamples=getattr(args, "bootstrap_resamples", 2000),
-        bootstrap_seed=getattr(args, "bootstrap_seed", 42),
-    )
+    project_context_manager = _enter_project_context(project)
+    try:
+        registry, _namespace, _script_components = _build_registry(
+            script=args.script,
+            config=_parse_json_object(getattr(args, "config", None), "config"),
+        )
+        aggregator_record = _select_aggregator(args, registry)
+        comparison = ledger.compare(
+            list(args.run_ids),
+            strict_lock=args.strict_lock,
+            registry=registry,
+            aggregator=(
+                aggregator_record.ref if aggregator_record is not None else None
+            ),
+            family=getattr(args, "family", None),
+            contrasts=_parse_cli_contrasts(getattr(args, "contrast", None)),
+            correction=getattr(args, "correction", "holm"),
+            bootstrap_resamples=getattr(args, "bootstrap_resamples", 2000),
+            bootstrap_seed=getattr(args, "bootstrap_seed", 42),
+        )
+    finally:
+        _exit_project_context(project_context_manager)
     payload = {
         "status": "ok",
         "command": "compare",
@@ -1262,22 +1353,26 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    _apply_common_project_context(args)
+    project = _apply_common_project_context(args)
     output_dir = Path(args.output_dir)
     ledger = ExperimentLedger(output_dir)
-    registry, _namespace, _script_components = _build_registry(
-        script=args.script,
-        config=_parse_json_object(getattr(args, "config", None), "config"),
-    )
-    manifest, executions, evaluations, metric_results = ledger.verify_run(
-        args.run_id,
-        strict_lock=True,
-        registry=registry,
-        allow_unresolved=bool(getattr(args, "allow_unresolved", False)),
-        allow_metric_errors=bool(getattr(args, "allow_metric_errors", False)),
-        allow_missing_integrity=bool(getattr(args, "allow_missing_integrity", False)),
-        resource_base_dir=getattr(args, "resource_base_dir", None),
-    )
+    project_context_manager = _enter_project_context(project)
+    try:
+        registry, _namespace, _script_components = _build_registry(
+            script=args.script,
+            config=_parse_json_object(getattr(args, "config", None), "config"),
+        )
+        manifest, executions, evaluations, metric_results = ledger.verify_run(
+            args.run_id,
+            strict_lock=True,
+            registry=registry,
+            allow_unresolved=bool(getattr(args, "allow_unresolved", False)),
+            allow_metric_errors=bool(getattr(args, "allow_metric_errors", False)),
+            allow_missing_integrity=bool(getattr(args, "allow_missing_integrity", False)),
+            resource_base_dir=getattr(args, "resource_base_dir", None),
+        )
+    finally:
+        _exit_project_context(project_context_manager)
     integrity_checked = ledger.integrity_checked(args.run_id)
     warnings: list[dict[str, str]] = []
     if not integrity_checked:
@@ -2559,14 +2654,28 @@ def _lock_resources(
                 source.relative_to(base.resolve())
             except ValueError as exc:
                 raise CliError(f"Resource path escapes base directory: {path_value}") from exc
+            if source.is_dir():
+                resource_id = payload.get("resource_id")
+                version = payload.get("version")
+                if not isinstance(resource_id, str) or not isinstance(version, str):
+                    raise CliError(
+                        "Directory resource declaration requires resource_id and version"
+                    )
+                try:
+                    ref = build_resource_set(
+                        resource_id,
+                        version,
+                        path_value,
+                        base_dir=base,
+                    )
+                except EvalKitError as exc:
+                    raise CliError(str(exc)) from exc
+                locked.append(ref.model_dump(mode="json"))
+                continue
             if not source.is_file():
                 raise CliError(f"Resource file not found: {path_value}")
-            from evalkit.core import sha256_file
-
             payload["digest"] = sha256_file(source)
         try:
-            from evalkit.core import ResourceRef
-
             ref = ResourceRef.model_validate(payload)
         except Exception as exc:  # noqa: BLE001 - schema error
             raise CliError(f"Invalid resource declaration: {exc}") from exc
@@ -2574,11 +2683,51 @@ def _lock_resources(
     return locked
 
 
+def _locked_dataset_content_digest(
+    raw: Mapping[str, Any],
+    locked: Mapping[str, Any],
+    registry: ComponentRegistry,
+    *,
+    resource_base_dir: str | Path | None,
+    project_root: str | Path | None,
+) -> str:
+    try:
+        ref = ArtifactRef.model_validate(dict(locked["dataset"]))
+        record = registry.resolve_ref(ref, kind="dataset", strict_lock=True)
+    except Exception as exc:  # noqa: BLE001 - fail as CLI usage/lock error
+        raise CliError(f"Cannot resolve dataset for content digest: {exc}") from exc
+    if locked.get("resources"):
+        try:
+            validate_resources(
+                locked.get("resources"),
+                base_dir=resource_base_dir,
+            )
+        except EvalKitError as exc:
+            raise CliError(f"Cannot validate locked resources: {exc}") from exc
+    config = raw.get("dataset_config")
+    if config is not None and not isinstance(config, Mapping):
+        raise CliError("Benchmark dataset_config must be a mapping")
+    try:
+        raw_samples = call_factory(
+            record.target,
+            dict(config) if isinstance(config, Mapping) else None,
+            label="Dataset",
+            project_root=project_root,
+        )
+        samples = normalize_samples(raw_samples)
+    except EvalKitError as exc:
+        raise CliError(f"Cannot compute dataset content digest: {exc}") from exc
+    return dataset_content_digest(samples)
+
+
 def _prepare_locked_benchmark(
     raw: Mapping[str, Any],
     registry: ComponentRegistry,
     *,
     resource_base_dir: str | Path | None = None,
+    include_content_digest: bool = False,
+    project_judge_config: Mapping[str, Any] | None = None,
+    project_root: str | Path | None = None,
 ) -> dict[str, Any]:
     locked = dict(raw)
     locked["dataset"] = _lock_ref(raw.get("dataset"), "dataset", registry)
@@ -2608,88 +2757,213 @@ def _prepare_locked_benchmark(
             raw.get("resources"),
             resource_base_dir,
         )
+    if project_judge_config is not None and locked.get("judge_config") is None:
+        locked["judge_config"] = dict(project_judge_config)
+    if include_content_digest or "dataset_content_digest" in raw:
+        locked["dataset_content_digest"] = _locked_dataset_content_digest(
+            raw,
+            locked,
+            registry,
+            resource_base_dir=resource_base_dir,
+            project_root=project_root,
+        )
     try:
-        from evalkit.core import BenchmarkSpec
-
         BenchmarkSpec.model_validate(dict(locked))
     except Exception as exc:  # noqa: BLE001 - schema error
         raise CliError(f"Invalid locked benchmark: {exc}") from exc
     return locked
 
 
+def _expand_benchmark_paths(raw_paths: Sequence[str]) -> list[Path]:
+    expanded: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_paths:
+        path = Path(raw)
+        if path.is_dir():
+            candidates: list[Path] = []
+            for suffix in ("*.yaml", "*.yml", "*.json"):
+                candidates.extend(sorted(path.glob(suffix)))
+        else:
+            candidates = [path]
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            expanded.append(candidate)
+    if not expanded:
+        raise CliError("No benchmark files found")
+    return expanded
+
+
 def _cmd_lock(args: argparse.Namespace) -> int:
-    config = _parse_json_object(getattr(args, "config", None), "config")
-    registry, _namespace, _script_components = _build_registry(
-        script=getattr(args, "script", None),
-        config=config,
-    )
-    benchmark_path = Path(args.benchmark)
-    raw = _read_document(benchmark_path)
-    locked = _prepare_locked_benchmark(
-        raw,
-        registry,
-        resource_base_dir=getattr(args, "resource_base_dir", None),
-    )
-    rendered = yaml.safe_dump(locked, sort_keys=False, allow_unicode=True)
+    project = load_project(args.project) if getattr(args, "project", None) else None
+    if project is not None:
+        if getattr(args, "script", None) is None and project.script:
+            args.script = _project_path(project, project.script)
+        if getattr(args, "plugin", None) is None and project.plugin:
+            args.plugin = project.plugin
+        if getattr(args, "resource_base_dir", None) is None:
+            args.resource_base_dir = str(project.root)
+    project_context_manager = _enter_project_context(project)
+    try:
+        config = _parse_json_object(getattr(args, "config", None), "config")
+        registry, _namespace, _script_components = _build_registry(
+            script=getattr(args, "script", None),
+            config=config,
+        )
+        raw_benchmarks = getattr(args, "benchmark", None)
+        if isinstance(raw_benchmarks, str):
+            raw_benchmarks = [raw_benchmarks]
+        if not raw_benchmarks:
+            raise CliError("lock requires --benchmark")
+        benchmark_paths = _expand_benchmark_paths(raw_benchmarks)
+        if getattr(args, "output", None) and len(benchmark_paths) > 1:
+            raise CliError("--output cannot be used when locking multiple benchmarks")
+        locked_entries: list[dict[str, Any]] = []
+        for benchmark_path in benchmark_paths:
+            raw = _read_document(benchmark_path)
+            locked = _prepare_locked_benchmark(
+                raw,
+                registry,
+                resource_base_dir=getattr(args, "resource_base_dir", None),
+                include_content_digest=bool(getattr(args, "content", False)),
+                project_judge_config=(
+                    project.scoring.judge_config if project is not None else None
+                ),
+                project_root=(
+                    project.root
+                    if project is not None
+                    else getattr(args, "resource_base_dir", None)
+                ),
+            )
+            rendered = yaml.safe_dump(locked, sort_keys=False, allow_unicode=True)
+            locked_entries.append(
+                {
+                    "benchmark": benchmark_path,
+                    "raw": raw,
+                    "locked": locked,
+                    "rendered": rendered,
+                }
+            )
+    finally:
+        _exit_project_context(project_context_manager)
     if getattr(args, "check", False):
-        existing = benchmark_path.read_text(encoding="utf-8")
-        if existing != rendered:
+        stale_results: list[tuple[Path, bool]] = []
+        for entry in locked_entries:
+            benchmark_path = entry["benchmark"]
+            existing = benchmark_path.read_text(encoding="utf-8")
+            stale_results.append((benchmark_path, existing != entry["rendered"]))
+        stale_paths = [str(path) for path, stale in stale_results if stale]
+        if stale_paths:
             payload = {
                 "status": "error",
                 "command": "lock",
-                "benchmark": str(benchmark_path),
+                "benchmark": str(stale_results[0][0]),
+                "benchmarks": [
+                    {"benchmark": str(path), "stale": stale}
+                    for path, stale in stale_results
+                ],
                 "stale": True,
             }
             _emit(payload)
             _emit_error(
-                f"Locked benchmark {benchmark_path} differs from generated lock; "
+                f"Locked benchmark(s) differ from generated lock: {', '.join(stale_paths)}; "
                 "re-run `evalkit lock` to regenerate",
                 error_type="StaleBenchmarkLock",
             )
             return 1
-        _emit(
-            {
-                "status": "ok",
-                "command": "lock",
-                "benchmark": str(benchmark_path),
-                "stale": False,
-                "written": False,
-            }
-        )
-        return 0
-    output_path = Path(args.output) if getattr(args, "output", None) else benchmark_path
-    if not getattr(args, "output", None) and not getattr(args, "write", False):
-        _emit(
-            {
-                "status": "ok",
-                "command": "lock",
-                "benchmark": str(benchmark_path),
-                "locked": locked,
-                "would_write": str(output_path),
-                "written": False,
-            }
-        )
-        return 0
-    output_path.write_text(rendered, encoding="utf-8")
-    _emit(
-        {
+        payload = {
             "status": "ok",
             "command": "lock",
-            "benchmark": str(benchmark_path),
-            "output": str(output_path),
-            "written": True,
+            "benchmark": str(stale_results[0][0]),
+            "stale": False,
+            "written": False,
         }
-    )
+        if len(stale_results) > 1:
+            payload["benchmarks"] = [
+                {"benchmark": str(path), "stale": stale}
+                for path, stale in stale_results
+            ]
+        _emit(payload)
+        return 0
+    single = len(locked_entries) == 1
+    output_option = getattr(args, "output", None)
+    write_mode = bool(output_option) or bool(getattr(args, "write", False))
+    if not write_mode:
+        if single:
+            entry = locked_entries[0]
+            output_path = Path(output_option) if output_option else entry["benchmark"]
+            _emit(
+                {
+                    "status": "ok",
+                    "command": "lock",
+                    "benchmark": str(entry["benchmark"]),
+                    "locked": entry["locked"],
+                    "would_write": str(output_path),
+                    "written": False,
+                }
+            )
+        else:
+            _emit(
+                {
+                    "status": "ok",
+                    "command": "lock",
+                    "benchmarks": [
+                        {
+                            "benchmark": str(entry["benchmark"]),
+                            "locked": entry["locked"],
+                            "would_write": str(entry["benchmark"]),
+                            "written": False,
+                        }
+                        for entry in locked_entries
+                    ],
+                    "written": False,
+                }
+            )
+        return 0
+    written_entries: list[dict[str, Any]] = []
+    for entry in locked_entries:
+        benchmark_path = entry["benchmark"]
+        output_path = Path(output_option) if output_option else benchmark_path
+        output_path.write_text(entry["rendered"], encoding="utf-8")
+        written_entries.append(
+            {
+                "benchmark": str(benchmark_path),
+                "output": str(output_path),
+                "written": True,
+            }
+        )
+    if single:
+        _emit(
+            {
+                "status": "ok",
+                "command": "lock",
+                **written_entries[0],
+            }
+        )
+    else:
+        _emit(
+            {
+                "status": "ok",
+                "command": "lock",
+                "benchmarks": written_entries,
+                "written": True,
+            }
+        )
     return 0
 
 
-def _cmd_validate(args: argparse.Namespace) -> int:
+def _validate_benchmark_payload(
+    args: argparse.Namespace,
+    benchmark_raw: str,
+) -> dict[str, Any]:
     config = _parse_json_object(getattr(args, "config", None), "config")
     registry, _namespace, _script_components = _build_registry(
         script=getattr(args, "script", None),
         config=config,
     )
-    spec = load_benchmark(args.benchmark)
+    spec = load_benchmark(benchmark_raw)
     active = registry
     dataset_record = active.resolve_ref(spec.dataset, kind="dataset", strict_lock=True)
     test_record = active.resolve_ref(spec.test, kind="test", strict_lock=True)
@@ -2717,32 +2991,800 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         dataset_record.target,
         effective_dataset_config,
         label="Dataset",
+        project_root=getattr(args, "resource_base_dir", None),
     )
     samples = normalize_samples(raw_samples)
-    from evalkit.core import dataset_content_digest
-
     content_digest = dataset_content_digest(samples)
+    if (
+        spec.dataset_content_digest is not None
+        and content_digest != spec.dataset_content_digest
+    ):
+        raise DigestMismatchError(
+            "Dataset content does not match the locked dataset_content_digest: "
+            f"expected {spec.dataset_content_digest}, got {content_digest}",
+            expected=spec.dataset_content_digest,
+            actual=content_digest,
+        )
     resources = validate_resources(
         [*spec.resources, *_declared_resource_metadata(evaluator_records)],
         base_dir=getattr(args, "resource_base_dir", None),
     )
-    _emit(
+    config_root = Path(
+        getattr(args, "resource_base_dir", None) or Path.cwd()
+    ).resolve()
+    config_diagnostics, resolved_paths = check_project_config_paths(
+        config_root,
         {
-            "status": "ok",
-            "command": "validate",
-            "benchmark_id": spec.benchmark_id,
-            "dataset": spec.dataset.model_dump(mode="json"),
-            "test": spec.test.model_dump(mode="json"),
-            "target": spec.target.model_dump(mode="json") if spec.target else None,
-            "target_digest": target_digest,
-            "evaluators": [ref.model_dump(mode="json") for ref in spec.evaluators],
-            "metrics": [ref.model_dump(mode="json") for ref in spec.metrics],
-            "sample_count": len(samples),
-            "dataset_content_digest": content_digest,
-            "resources": [ref.model_dump(mode="json") for ref in resources],
-        }
+            "data": effective_dataset_config,
+            "target": (
+                config if config is not None else spec.target_config
+            ),
+        },
     )
+    config_errors = any(
+        item["severity"] == "error" for item in config_diagnostics
+    )
+    return {
+        "status": "error" if config_errors else "ok",
+        "command": "validate",
+        "benchmark_id": spec.benchmark_id,
+        "dataset": spec.dataset.model_dump(mode="json"),
+        "test": spec.test.model_dump(mode="json"),
+        "target": spec.target.model_dump(mode="json") if spec.target else None,
+        "target_digest": target_digest,
+        "evaluators": [ref.model_dump(mode="json") for ref in spec.evaluators],
+        "metrics": [ref.model_dump(mode="json") for ref in spec.metrics],
+        "sample_count": len(samples),
+        "dataset_content_digest": content_digest,
+        "locked_dataset_content_digest": spec.dataset_content_digest,
+        "resources": [ref.model_dump(mode="json") for ref in resources],
+        "resolved_paths": resolved_paths,
+        "diagnostics": config_diagnostics,
+    }
+
+
+def _resolve_project_component(
+    registry: ComponentRegistry,
+    kind: str,
+    artifact_id: str | None,
+    version: str | None,
+    diagnostics: list[dict[str, Any]],
+) -> ComponentRecord | None:
+    if not artifact_id:
+        return None
+    try:
+        return registry.resolve_ref(
+            artifact_id,
+            version,
+            kind=kind,  # type: ignore[arg-type]
+            strict_lock=version is not None,
+        )
+    except EvalKitError as exc:
+        diagnostics.append(
+            diagnostic(
+                "component_unresolved",
+                "error",
+                f"Cannot resolve project {kind} component "
+                f"{artifact_id}@{version or 'latest'}: {exc}",
+                details={
+                    "kind": kind,
+                    "artifact_id": artifact_id,
+                    "version": version,
+                },
+            )
+        )
+        return None
+
+
+def _component_summary(record: ComponentRecord | None) -> dict[str, Any] | None:
+    if record is None:
+        return None
+    return {
+        "artifact_id": record.ref.artifact_id,
+        "version": record.ref.version,
+        "digest": record.ref.digest,
+        "kind": record.kind,
+    }
+
+
+def _project_benchmark_diagnostics(
+    *,
+    project: ProjectConfig,
+    benchmark_path: Path,
+    registry: ComponentRegistry,
+    components: Mapping[str, ComponentRecord | None],
+    project_content_digest: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    diagnostics: list[dict[str, Any]] = []
+    display_path = str(benchmark_path)
+    try:
+        display_path = str(benchmark_path.resolve().relative_to(project.root))
+    except ValueError:
+        pass
+    try:
+        spec = load_benchmark(benchmark_path)
+    except EvalKitError as exc:
+        diagnostics.append(
+            diagnostic(
+                "benchmark_invalid",
+                "error",
+                f"Cannot load benchmark {benchmark_path}: {exc}",
+                path=display_path,
+            )
+        )
+        return diagnostics, None
+    if spec.benchmark_id != project.benchmark_id:
+        diagnostics.append(
+            diagnostic(
+                "benchmark_id_mismatch",
+                "error",
+                f"Project benchmark_id {project.benchmark_id!r} differs from "
+                f"benchmark {display_path} benchmark_id {spec.benchmark_id!r}",
+                path=display_path,
+                details={
+                    "project": project.benchmark_id,
+                    "benchmark": spec.benchmark_id,
+                },
+            )
+        )
+    if not _json_equal(spec.judge_config, project.scoring.judge_config):
+        diagnostics.append(
+            diagnostic(
+                "judge_config_mismatch",
+                "error",
+                f"Project judge_config differs from benchmark {display_path}",
+                path=display_path,
+                details={
+                    "project": project.scoring.judge_config,
+                    "benchmark": spec.judge_config,
+                },
+            )
+        )
+    if (
+        spec.dataset_config is not None
+        and project.data.config is not None
+        and not _json_equal(spec.dataset_config, project.data.config)
+    ):
+        diagnostics.append(
+            diagnostic(
+                "dataset_config_differs",
+                "warning",
+                f"Benchmark {display_path} dataset_config differs from configs/data.yaml",
+                path=display_path,
+            )
+        )
+    if (
+        spec.target_config is not None
+        and project.target.config is not None
+        and not _json_equal(spec.target_config, project.target.config)
+    ):
+        diagnostics.append(
+            diagnostic(
+                "target_config_differs",
+                "warning",
+                f"Benchmark {display_path} target_config differs from configs/target.yaml",
+                path=display_path,
+            )
+        )
+    ref_groups: dict[str, list[ArtifactRef]] = {
+        "dataset": [spec.dataset],
+        "test": [spec.test],
+        "target": [spec.target] if spec.target is not None else [],
+        "evaluator": list(spec.evaluators),
+        "metric": list(spec.metrics),
+        "aggregator": [spec.aggregator] if spec.aggregator is not None else [],
+    }
+    for kind, refs in ref_groups.items():
+        project_record = components.get(kind)
+        for ref in refs:
+            try:
+                registry.resolve_ref(ref, kind=kind, strict_lock=True)  # type: ignore[arg-type]
+            except EvalKitError as exc:
+                diagnostics.append(
+                    diagnostic(
+                        "benchmark_component_unresolved",
+                        "error",
+                        f"Cannot resolve benchmark {kind} {ref.artifact_id}@{ref.version}: {exc}",
+                        path=display_path,
+                        details={
+                            "kind": kind,
+                            "artifact_id": ref.artifact_id,
+                            "version": ref.version,
+                        },
+                    )
+                )
+                continue
+            if project_record is None:
+                continue
+            if ref.artifact_id == project_record.ref.artifact_id:
+                if (
+                    ref.version != project_record.ref.version
+                    or ref.digest != project_record.ref.digest
+                ):
+                    diagnostics.append(
+                        diagnostic(
+                            "component_lock_mismatch",
+                            "error",
+                            f"Benchmark {kind} {ref.artifact_id}@{ref.version} "
+                            f"differs from project-resolved "
+                            f"{project_record.ref.artifact_id}@"
+                            f"{project_record.ref.version}",
+                            path=display_path,
+                            details={
+                                "kind": kind,
+                                "benchmark": ref.model_dump(mode="json"),
+                                "project": project_record.ref.model_dump(mode="json"),
+                            },
+                        )
+                    )
+            elif kind in ("dataset", "target", "test") or len(refs) == 1:
+                diagnostics.append(
+                    diagnostic(
+                        "component_reference_differs",
+                        "warning",
+                        f"Benchmark {kind} reference {ref.artifact_id}@{ref.version} "
+                        f"differs from project {kind} "
+                        f"{project_record.ref.artifact_id}@{project_record.ref.version}",
+                        path=display_path,
+                        details={
+                            "kind": kind,
+                            "benchmark": ref.model_dump(mode="json"),
+                            "project": project_record.ref.model_dump(mode="json"),
+                        },
+                    )
+                )
+    if (
+        spec.dataset_content_digest is not None
+        and project_content_digest is not None
+        and spec.dataset_content_digest != project_content_digest
+    ):
+        diagnostics.append(
+            diagnostic(
+                "dataset_content_digest_mismatch",
+                "error",
+                f"Benchmark {display_path} locked dataset_content_digest differs "
+                "from the project dataset content",
+                path=display_path,
+                details={
+                    "benchmark": spec.dataset_content_digest,
+                    "project": project_content_digest,
+                },
+            )
+        )
+    summary = {
+        "path": display_path,
+        "benchmark_id": spec.benchmark_id,
+        "dataset_content_digest_locked": spec.dataset_content_digest,
+        "diagnostic_count": len(diagnostics),
+    }
+    return diagnostics, summary
+
+
+def _validate_project_payload(
+    project_path: str | Path,
+    *,
+    command: str,
+    explicit_benchmarks: Sequence[str] | None = None,
+    strict: bool = False,
+) -> tuple[dict[str, Any], int]:
+    manifest = Path(project_path)
+    diagnostics: list[dict[str, Any]] = []
+    project: ProjectConfig | None = None
+    try:
+        project = load_project(manifest)
+    except EvalKitError as exc:
+        diagnostics.append(
+            diagnostic(
+                "manifest_invalid",
+                "error",
+                f"Invalid project manifest: {exc}",
+                path=str(manifest),
+            )
+        )
+        root = manifest.resolve().parent
+    else:
+        root = project.root
+        diagnostics.extend(check_project_layout(root))
+        diagnostics.extend(check_project_gitignore(root))
+        raw_manifest: dict[str, Any] = {}
+        if manifest.is_file():
+            try:
+                loaded = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    raw_manifest = dict(loaded)
+            except Exception:  # noqa: BLE001 - load_project already validated
+                raw_manifest = {}
+        for key in ("data", "target", "runtime", "scoring"):
+            value = raw_manifest.get(key)
+            if isinstance(value, str) and "${" not in value:
+                candidate = Path(value)
+                if not candidate.is_absolute():
+                    candidate = root / candidate
+                if not candidate.exists():
+                    diagnostics.append(
+                        diagnostic(
+                            "manifest_file_missing",
+                            "error",
+                            f"evalkit.yaml {key} path does not exist: {value}",
+                            path=str(manifest.resolve().relative_to(root))
+                            if manifest.resolve().is_relative_to(root)
+                            else str(manifest),
+                            details={"key": key, "value": value},
+                        )
+                    )
+        config_diagnostics, resolved_paths = check_project_config_paths(
+            root,
+            {
+                "data": project.data.config,
+                "target": project.target.config,
+            },
+        )
+        diagnostics.extend(config_diagnostics)
+        if project.script:
+            script_path = Path(project.script)
+            if not script_path.is_absolute():
+                script_path = root / script_path
+            if not script_path.is_file():
+                diagnostics.append(
+                    diagnostic(
+                        "script_missing",
+                        "error",
+                        f"Project script does not exist: {project.script}",
+                        path=project.script,
+                    )
+                )
+    if project is None:
+        payload = {
+            "status": "error",
+            "command": command,
+            "project": str(manifest),
+            "root": str(root),
+            "diagnostics": diagnostics,
+            "summary": {
+                "errors": sum(1 for item in diagnostics if item["severity"] == "error"),
+                "warnings": sum(
+                    1 for item in diagnostics if item["severity"] == "warning"
+                ),
+            },
+            "migration": migration_suggestions(root),
+            "legacy_directories": detect_legacy_directories(root),
+        }
+        return payload, 1
+
+    def add_diagnostics(items: Sequence[dict[str, Any]]) -> None:
+        diagnostics.extend(items)
+
+    resources_payload: list[dict[str, Any]] = []
+    if project.data.resources:
+        try:
+            validated = validate_resources(
+                project.data.resources,
+                base_dir=root,
+            )
+            resources_payload = [
+                ref.model_dump(mode="json") for ref in validated
+            ]
+        except EvalKitError as exc:
+            diagnostics.append(
+                diagnostic(
+                    "resource_invalid",
+                    "error",
+                    f"Project resource validation failed: {exc}",
+                    path="configs/data.yaml",
+                )
+            )
+            resources_payload = [
+                ref.model_dump(mode="json") for ref in project.data.resources
+            ]
+
+    registry: ComponentRegistry
+    config = None
+    script_value = project.script
+    script_resolved: str | None = None
+    if script_value:
+        candidate = Path(script_value)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        if candidate.is_file():
+            script_resolved = str(candidate)
+    project_context_manager = project_context(root)
+    project_context_manager.__enter__()
+    try:
+        try:
+            registry, _namespace, _script_components = _build_registry(
+                script=script_resolved,
+                config=config,
+            )
+        except Exception as exc:  # noqa: BLE001 - script import failures are diagnostics
+            diagnostics.append(
+                diagnostic(
+                    "component_load_failed",
+                    "error",
+                    f"Cannot load project components: {exc}",
+                )
+            )
+            registry = ComponentRegistry()
+            register_builtin_target_test(registry)
+        components: dict[str, ComponentRecord | None] = {
+            "dataset": _resolve_project_component(
+                registry,
+                "dataset",
+                project.data.dataset,
+                project.data.version,
+                diagnostics,
+            ),
+            "target": _resolve_project_component(
+                registry,
+                "target",
+                project.target.target,
+                project.target.version,
+                diagnostics,
+            ),
+            "test": _resolve_project_component(
+                registry,
+                "test",
+                project.test,
+                project.test_version,
+                diagnostics,
+            ),
+            "evaluator": _resolve_project_component(
+                registry,
+                "evaluator",
+                project.scoring.evaluator,
+                project.scoring.evaluator_version,
+                diagnostics,
+            ),
+            "aggregator": _resolve_project_component(
+                registry,
+                "aggregator",
+                project.scoring.aggregator,
+                project.scoring.aggregator_version,
+                diagnostics,
+            ),
+        }
+        evaluator_record = components.get("evaluator")
+        if (
+            evaluator_record is not None
+            and project.scoring.metrics
+            and not _declares_metrics(
+                evaluator_record,
+                project.scoring.metrics,
+                None,
+            )
+        ):
+            diagnostics.append(
+                diagnostic(
+                    "metrics_mismatch",
+                    "error",
+                    "Evaluator does not declare the metrics listed in configs/scoring.yaml",
+                    path="configs/scoring.yaml",
+                    details={"metrics": list(project.scoring.metrics)},
+                )
+            )
+        sample_count: int | None = None
+        content_digest: str | None = None
+        dataset_record = components.get("dataset")
+        if dataset_record is not None:
+            try:
+                raw_samples = call_factory(
+                    dataset_record.target,
+                    project.data.config,
+                    label="Dataset",
+                    project_root=root,
+                )
+                samples = normalize_samples(raw_samples)
+                sample_count = len(samples)
+                content_digest = dataset_content_digest(samples)
+            except Exception as exc:  # noqa: BLE001 - dataset failures are diagnostics
+                diagnostics.append(
+                    diagnostic(
+                        "dataset_load_failed",
+                        "error",
+                        f"Cannot load project dataset: {exc}",
+                        path="configs/data.yaml",
+                    )
+                )
+        benchmark_paths = discover_benchmark_files(
+            root,
+            explicit_benchmarks,
+        )
+        benchmarks_checked: list[dict[str, Any]] = []
+        for benchmark_path in benchmark_paths:
+            benchmark_diagnostics, summary = _project_benchmark_diagnostics(
+                project=project,
+                benchmark_path=benchmark_path,
+                registry=registry,
+                components=components,
+                project_content_digest=content_digest,
+            )
+            add_diagnostics(benchmark_diagnostics)
+            if summary is not None:
+                benchmarks_checked.append(summary)
+        component_payload = {
+            kind: _component_summary(record)
+            for kind, record in components.items()
+        }
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "command": command,
+            "project": str(manifest.resolve()),
+            "root": str(root),
+            "name": project.name,
+            "benchmark_id": project.benchmark_id,
+            "diagnostics": diagnostics,
+            "resolved_paths": resolved_paths,
+            "components": component_payload,
+            "resources": resources_payload,
+            "sample_count": sample_count,
+            "dataset_content_digest": content_digest,
+            "benchmarks_checked": benchmarks_checked,
+            "migration": migration_suggestions(root),
+            "legacy_directories": detect_legacy_directories(root),
+            "strict": strict,
+        }
+    finally:
+        project_context_manager.__exit__(None, None, None)
+    error_count = sum(1 for item in diagnostics if item["severity"] == "error")
+    warning_count = sum(1 for item in diagnostics if item["severity"] == "warning")
+    payload["summary"] = {
+        "errors": error_count,
+        "warnings": warning_count,
+    }
+    failed = error_count > 0 or (strict and warning_count > 0)
+    if failed:
+        payload["status"] = "error"
+        return payload, 1
+    return payload, 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    project_path = getattr(args, "project", None)
+    benchmark_raw = getattr(args, "benchmark", None)
+    if isinstance(benchmark_raw, str):
+        benchmark_raw = [benchmark_raw]
+    if project_path is None and not benchmark_raw:
+        raise CliError("validate requires --benchmark or --project")
+    if project_path is not None:
+        payload, code = _validate_project_payload(
+            project_path,
+            command="validate",
+            explicit_benchmarks=benchmark_raw,
+            strict=bool(getattr(args, "strict", False)),
+        )
+        _emit(payload, output_path=getattr(args, "output", None))
+        return code
+    if len(benchmark_raw) == 1:
+        payload = _validate_benchmark_payload(args, benchmark_raw[0])
+        _emit(payload, output_path=getattr(args, "output", None))
+        return 1 if payload["status"] == "error" else 0
+    payloads = [
+        _validate_benchmark_payload(args, item) for item in benchmark_raw
+    ]
+    combined_status = (
+        "error"
+        if any(item["status"] == "error" for item in payloads)
+        else "ok"
+    )
+    combined = {
+        "status": combined_status,
+        "command": "validate",
+        "benchmarks": payloads,
+        "diagnostics": [],
+    }
+    _emit(combined, output_path=getattr(args, "output", None))
+    return 1 if combined_status == "error" else 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    project_path = getattr(args, "project", None)
+    if project_path is None:
+        candidate = Path.cwd() / "evalkit.yaml"
+        if not candidate.is_file():
+            candidate = project_paths().root / "evalkit.yaml"
+        if not candidate.is_file():
+            raise CliError("No evalkit.yaml found; pass --project PATH")
+        project_path = str(candidate)
+    payload, code = _validate_project_payload(
+        project_path,
+        command="doctor",
+        explicit_benchmarks=None,
+        strict=bool(getattr(args, "strict", False)),
+    )
+    _emit(payload, output_path=getattr(args, "output", None))
+    return code
+
+
+def _cmd_paths(args: argparse.Namespace) -> int:
+    project_path = getattr(args, "project", None)
+    if project_path is not None:
+        project = load_project(project_path)
+        paths = project_paths(project.root)
+        manifest = str(Path(project_path).resolve())
+    else:
+        paths = project_paths()
+        manifest_path = paths.root / "evalkit.yaml"
+        manifest = str(manifest_path) if manifest_path.is_file() else None
+    path_map = {
+        key: str(value)
+        for key, value in paths.as_dict().items()
+    }
+    payload = {
+        "status": "ok",
+        "command": "paths",
+        "project": manifest,
+        **path_map,
+        "paths": path_map,
+        "responsibilities": {
+            "datasets": "raw, processed, golden, and manifests data roots",
+            "reports": "generated evaluation reports and report templates",
+            "outputs": "local runtime outputs and transient artifacts",
+        },
+    }
+    _emit(payload, output_path=getattr(args, "output", None))
     return 0
+
+
+def _parse_migration_maps(
+    raw_maps: Sequence[str] | None,
+    root: Path,
+) -> list[tuple[str, str]]:
+    mappings: list[tuple[str, str]] = []
+    seen_sources: set[str] = set()
+    for raw in raw_maps or ():
+        text = str(raw)
+        if "=" not in text:
+            raise CliError(
+                f"Invalid --map value {text!r}; expected SOURCE=DESTINATION"
+            )
+        source, destination = (part.strip() for part in text.split("=", 1))
+        if not source or not destination:
+            raise CliError(f"Invalid --map value {text!r}")
+        for label, value in (("source", source), ("destination", destination)):
+            path = Path(value)
+            if path.is_absolute() or ".." in path.parts:
+                raise CliError(
+                    f"Migration {label} must be a project-relative path inside root: {value!r}"
+                )
+        if source in seen_sources:
+            raise CliError(f"Duplicate migration source: {source!r}")
+        seen_sources.add(source)
+        mappings.append((source, destination))
+    if mappings:
+        return mappings
+    return [
+        (item["source"], item["destination"])
+        for item in migration_suggestions(root)
+    ]
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    if getattr(args, "project", None):
+        project = load_project(args.project)
+        root = project.root
+    else:
+        root = Path.cwd().resolve()
+        manifest = root / "evalkit.yaml"
+        if manifest.is_file():
+            root = load_project(manifest).root
+    mappings = _parse_migration_maps(
+        getattr(args, "map", None),
+        root,
+    )
+    moves: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    for source_rel, destination_rel in mappings:
+        source = (root / source_rel).resolve()
+        destination = (root / destination_rel).resolve()
+        for candidate in (source, destination):
+            try:
+                candidate.relative_to(root)
+            except ValueError as exc:
+                raise CliError(
+                    f"Migration path escapes project root: {candidate}"
+                ) from exc
+        if not source.exists():
+            conflicts.append(
+                {
+                    "source": source_rel,
+                    "destination": destination_rel,
+                    "reason": "source_missing",
+                }
+            )
+            continue
+        if source.is_file():
+            target_file = destination
+            if destination.exists() and destination.is_dir():
+                target_file = destination / source.name
+            if target_file.exists():
+                conflicts.append(
+                    {
+                        "source": source_rel,
+                        "destination": str(target_file.relative_to(root)),
+                        "reason": "destination_exists",
+                    }
+                )
+            else:
+                moves.append(
+                    {
+                        "source": source_rel,
+                        "destination": str(target_file.relative_to(root)),
+                    }
+                )
+            continue
+        if destination.exists() and not destination.is_dir():
+            conflicts.append(
+                {
+                    "source": source_rel,
+                    "destination": destination_rel,
+                    "reason": "destination_not_directory",
+                }
+            )
+            continue
+        for child in sorted(source.rglob("*"), key=lambda item: item.as_posix()):
+            if not child.is_file():
+                continue
+            relative_child = child.relative_to(source)
+            target_file = destination / relative_child
+            move = {
+                "source": str(child.relative_to(root)),
+                "destination": str(target_file.relative_to(root)),
+            }
+            if target_file.exists():
+                conflicts.append(
+                    {
+                        **move,
+                        "reason": "destination_exists",
+                    }
+                )
+            else:
+                moves.append(move)
+    apply = bool(getattr(args, "apply", False))
+    applied_moves: list[dict[str, Any]] = []
+    if apply and not conflicts and moves:
+        source_dirs: set[Path] = set()
+        for move in moves:
+            source_file = root / move["source"]
+            target_file = root / move["destination"]
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source_file), str(target_file))
+            applied_moves.append(move)
+            source_dirs.add(source_file.parent)
+        for source_root_name, _ in mappings:
+            source_root = (root / source_root_name).resolve()
+            if source_root.is_dir():
+                for directory in sorted(
+                    source_root.rglob("*"),
+                    key=lambda item: len(item.parts),
+                    reverse=True,
+                ):
+                    if directory.is_dir() and not any(directory.iterdir()):
+                        directory.rmdir()
+                if not any(source_root.iterdir()):
+                    source_root.rmdir()
+        for directory in sorted(
+            source_dirs,
+            key=lambda item: len(item.parts),
+            reverse=True,
+        ):
+            if directory.is_dir() and not any(directory.iterdir()):
+                directory.rmdir()
+    failed = bool(conflicts)
+    payload = {
+        "status": "error" if failed else "ok",
+        "command": "migrate",
+        "root": str(root),
+        "dry_run": not apply,
+        "applied": bool(apply and not conflicts),
+        "mappings": [
+            {"source": source, "destination": destination}
+            for source, destination in mappings
+        ],
+        "moves": moves,
+        "conflicts": conflicts,
+        "applied_moves": applied_moves,
+    }
+    _emit(payload)
+    return 1 if failed else 0
 
 
 def _declared_resource_metadata(records: Sequence[ComponentRecord]) -> list[Any]:
@@ -2892,6 +3934,18 @@ def _build_parser() -> argparse.ArgumentParser:
     init_parser.add_argument("path", nargs="?", default=".")
     init_parser.add_argument("--name", default=None)
     init_parser.add_argument("--force", action="store_true")
+    init_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview generated files and migration suggestions without writing.",
+    )
+    init_parser.add_argument(
+        "--adopt-existing",
+        "--adopt",
+        dest="adopt_existing",
+        action="store_true",
+        help="Keep existing files and fill in only missing scaffold files.",
+    )
     init_parser.set_defaults(handler=_cmd_init)
 
     run_parser = subparsers.add_parser("run")
@@ -3043,18 +4097,31 @@ def _build_parser() -> argparse.ArgumentParser:
     prune_parser.set_defaults(handler=_cmd_prune)
 
     validate_parser = subparsers.add_parser("validate")
-    validate_parser.add_argument("--benchmark", required=True)
+    validate_parser.add_argument("--benchmark", action="append", default=None)
+    validate_parser.add_argument("--project", default=None)
     validate_parser.add_argument("--script", default=None)
     validate_parser.add_argument("--plugin", default=None)
     validate_parser.add_argument("--config", default=None)
     validate_parser.add_argument("--resource-base-dir", default=None)
+    validate_parser.add_argument("--strict", action="store_true")
+    validate_parser.add_argument(
+        "--output",
+        default=None,
+        help="Also write the JSON response to this file path.",
+    )
     validate_parser.set_defaults(handler=_cmd_validate)
 
     lock_parser = subparsers.add_parser("lock")
-    lock_parser.add_argument("--benchmark", required=True)
+    lock_parser.add_argument("--benchmark", action="append", required=True)
+    lock_parser.add_argument("--project", default=None)
     lock_parser.add_argument("--output", default=None)
     lock_parser.add_argument("--check", action="store_true")
     lock_parser.add_argument("--write", action="store_true")
+    lock_parser.add_argument(
+        "--content",
+        action="store_true",
+        help="Resolve the dataset and lock its dataset_content_digest.",
+    )
     lock_parser.add_argument("--script", default=None)
     lock_parser.add_argument("--plugin", default=None)
     lock_parser.add_argument("--config", default=None)
@@ -3075,6 +4142,40 @@ def _build_parser() -> argparse.ArgumentParser:
     components_parser.add_argument("--script", default=None)
     components_parser.add_argument("--config", default=None)
     components_parser.set_defaults(handler=_cmd_components)
+
+    doctor_parser = subparsers.add_parser("doctor")
+    doctor_parser.add_argument("--project", default=None)
+    doctor_parser.add_argument("--strict", action="store_true")
+    doctor_parser.add_argument(
+        "--output",
+        default=None,
+        help="Also write the JSON response to this file path.",
+    )
+    doctor_parser.set_defaults(handler=_cmd_doctor)
+
+    paths_parser = subparsers.add_parser("paths")
+    paths_parser.add_argument("--project", default=None)
+    paths_parser.add_argument(
+        "--output",
+        default=None,
+        help="Also write the JSON response to this file path.",
+    )
+    paths_parser.set_defaults(handler=_cmd_paths)
+
+    migrate_parser = subparsers.add_parser("migrate")
+    migrate_parser.add_argument("--project", default=None)
+    migrate_parser.add_argument(
+        "--map",
+        action="append",
+        default=None,
+        help="Move mapping SOURCE=DESTINATION relative to the project root (repeatable).",
+    )
+    migrate_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply the migration plan; without this flag migrate is a dry run.",
+    )
+    migrate_parser.set_defaults(handler=_cmd_migrate)
     return parser
 
 

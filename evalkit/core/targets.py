@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import ValidationError
@@ -12,6 +13,7 @@ from .contracts import ArtifactRef, Sample, SampleView
 from .errors import SchemaError
 from .factories import call_factory
 from .hashing import sha256_callable
+from .paths import ProjectPaths
 from .registry import (
     ComponentRecord,
     ComponentRegistry,
@@ -28,9 +30,18 @@ _TARGET_PREDICT_METADATA: dict[str, Any] = {"builtin": True}
 def call_target_builder(
     builder: Callable[..., Any],
     config: Mapping[str, Any] | None = None,
+    *,
+    project_root: str | Path | None = None,
+    context: ProjectPaths | None = None,
 ) -> Any:
     """Invoke a target factory, forwarding runtime ``config`` only when accepted."""
-    return call_factory(builder, config, label="Target")
+    return call_factory(
+        builder,
+        config,
+        label="Target",
+        project_root=project_root,
+        context=context,
+    )
 
 
 def resolve_target(
@@ -39,6 +50,8 @@ def resolve_target(
     registry: ComponentRegistry | None = None,
     strict_lock: bool = False,
     config: Mapping[str, Any] | None = None,
+    project_root: str | Path | None = None,
+    context: ProjectPaths | None = None,
 ) -> tuple[Any, ComponentRecord]:
     """Resolve a locked target component and build its runtime target object."""
     record = resolve_component(
@@ -47,7 +60,15 @@ def resolve_target(
         registry=registry,
         strict_lock=strict_lock,
     )
-    return call_target_builder(record.target, config), record
+    return (
+        call_target_builder(
+            record.target,
+            config,
+            project_root=project_root,
+            context=context,
+        ),
+        record,
+    )
 
 
 @runtime_checkable

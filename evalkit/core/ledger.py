@@ -2454,6 +2454,7 @@ def _prepare_eval_target(
     strict_lock: bool,
     target_config: Mapping[str, Any] | None,
     target_ref: ArtifactRef | None,
+    project_root: str | Path | None = None,
 ) -> tuple[Any, ArtifactRef | None]:
     if target is None:
         return None, target_ref
@@ -2476,6 +2477,7 @@ def _prepare_eval_target(
             registry=registry,
             strict_lock=strict_lock,
             config=target_config,
+            project_root=project_root,
         )
         if target_ref is not None and not _same_ref(target_ref, record.ref):
             raise SchemaError(
@@ -2678,6 +2680,8 @@ def eval_run(
     target_config: Mapping[str, Any] | None = None,
     resources: Sequence[ResourceRef | Mapping[str, Any]] | None = None,
     resource_base_dir: str | Path | None = None,
+    project_root: str | Path | None = None,
+    expected_dataset_content_digest: str | None = None,
     target_fingerprint: str | None = None,
     target_ref: ArtifactRef | None = None,
     aggregator: Any = None,
@@ -2744,6 +2748,7 @@ def eval_run(
         strict_lock=strict_lock,
         target_config=normalized_target_config,
         target_ref=target_ref,
+        project_root=project_root,
     )
     dataset_record = resolve_component(
         dataset,
@@ -2755,9 +2760,20 @@ def eval_run(
         dataset_record.target,
         normalized_dataset_config,
         label="Dataset",
+        project_root=project_root,
     )
     samples = normalize_samples(raw_samples)
     content_digest = dataset_content_digest(samples)
+    if (
+        expected_dataset_content_digest is not None
+        and not hmac.compare_digest(content_digest, expected_dataset_content_digest)
+    ):
+        raise DigestMismatchError(
+            "Dataset content does not match the locked dataset_content_digest: "
+            f"expected {expected_dataset_content_digest}, got {content_digest}",
+            expected=expected_dataset_content_digest,
+            actual=content_digest,
+        )
     evaluator_records = _normalize_evaluators(
         evaluators,
         evaluator,

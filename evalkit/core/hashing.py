@@ -111,6 +111,16 @@ def _normalize_resource_refs(resources: Any) -> list[dict[str, Any]] | None:
             payload = dict(item)
         else:
             raise SchemaError("resources must contain ResourceRef values")
+        files = payload.get("files")
+        if isinstance(files, list):
+            payload["files"] = sorted(
+                files,
+                key=lambda entry: (
+                    str(entry.get("path", ""))
+                    if isinstance(entry, Mapping)
+                    else str(entry)
+                ),
+            )
         normalized.append(payload)
     normalized.sort(
         key=lambda item: (

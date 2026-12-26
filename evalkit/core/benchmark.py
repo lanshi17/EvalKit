@@ -39,6 +39,10 @@ class BenchmarkSpec(BaseModel):
     target_fingerprint: str | None = None
     strict_lock: bool = True
     resources: list[ResourceRef] = Field(default_factory=list)
+    dataset_content_digest: str | None = Field(
+        default=None,
+        pattern=r"^sha256:[0-9a-f]{64}$",
+    )
     dataset_config: dict[str, Any] | None = None
     target_config: dict[str, Any] | None = None
 
@@ -208,6 +212,7 @@ def run_benchmark(
     target_config: Mapping[str, Any] | None = None,
     dataset_config: Mapping[str, Any] | None = None,
     resource_base_dir: str | Path | None = None,
+    project_root: str | Path | None = None,
     seeds: list[int] | None = None,
     ledger: Any = None,
     registry: ComponentRegistry | None = None,
@@ -278,6 +283,7 @@ def run_benchmark(
         resolved_target = call_target_builder(
             target_record.target,
             effective_target_config,
+            project_root=project_root,
         )
         resolved_target_ref = target_record.ref
     return eval_run(
@@ -309,6 +315,8 @@ def run_benchmark(
         target_config=effective_target_config,
         resources=spec.resources,
         resource_base_dir=resource_base_dir,
+        project_root=project_root,
+        expected_dataset_content_digest=spec.dataset_content_digest,
         aggregator=effective_aggregator,
         stage_id=stage_id,
         experiment_id=experiment_id,

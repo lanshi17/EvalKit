@@ -24,6 +24,8 @@ evalkit/
 │   ├── benchmark.py              # YAML/JSON 声明式 Benchmark 加载、锁定校验与执行
 │   ├── decorators.py             # @dataset, @test, @evaluator, @metric, @aggregator
 │   ├── factories.py              # 组件工厂运行时配置调用协议（config/config=/**kwargs）
+│   ├── paths.py                  # 项目根/数据/报告/输出路径 API 与项目上下文
+│   ├── project_checks.py         # 项目布局、git 边界、配置路径与迁移诊断
 │   ├── resources.py              # ResourceRef 解析、路径 containment 与 SHA-256 校验
 │   ├── seeds.py                  # seed 上下文与 seed 参数转发辅助
 │   ├── discovery.py              # collect_components / register_components 公共发现 API
@@ -42,7 +44,8 @@ evalkit/
 │   ├── rag_qa/                   # RAG 知识问答评测插件
 │   └── ie/                       # 信息抽取评测插件
 ├── cli/
-│   └── main.py                   # evalkit run / re-eval / compare / verify
+│   ├── init_templates.py         # 项目脚手架模板
+│   └── main.py                   # evalkit run / re-eval / compare / verify / validate / lock / doctor / paths / migrate
 └── tests/
     ├── contract/                 # 【CI 铁律】8 条通用架构门禁 + Core AST 零依赖检查
     └── e2e/                      # RAG + IE 端到端冒烟测试
@@ -182,6 +185,8 @@ class RunManifest(BaseModel):
 - 资源组件与发现：`resources=` 元数据进入 `sha256_callable(..., resources=...)` 组件 digest 与 `RunManifest.resources`；`ResourceResolver` 提供 digest 级缓存与 `closure`；`collect_components`/`register_components` 提供公共发现/批量注册。
 - Runner/远程扩展：`Runner` 支持 `max_retries`/`retry_backoff_s`/`cancel()`（本地线程协作取消、MP 终止进程，记录 `Cancelled`）；可选根模块 `evalkit/remote.py` 的 `HttpTarget` 实现标准 target 协议、preflight、幂等 request id、重试与失败分类，不进入 core 纯净边界。
 - 治理 CLI 与存储：CLI 新增 `lock`/`validate`/`components`；可选 `evalkit.core.store.ContentAddressedStore` 提供 digest 寻址写入、读取校验、export/snapshot/pin/verify_pinned。
+- 项目路径、布局校验与迁移（1.2.5）：`evalkit.core.paths`/`evalkit.paths` 提供 `ProjectPaths`、`project_root()`、`datasets_root()`、`reports_root()`、`outputs_root()`、`configs_root()`、`project_context()` 与 `resolve_project_path()`；解析顺序为显式 start → 活动 context → `EVALKIT_PROJECT_ROOT` → 最近 `evalkit.yaml` → cwd。`load_project()` 对清单/section 字符串插值 `${PROJECT_ROOT}`/`${DATASETS_ROOT}`/`${REPORTS_ROOT}`/`${OUTPUTS_ROOT}` 等标准变量（未知变量保持字面值）；`call_factory` 仅在工厂显式声明 `project_root`/`context` 参数时注入，且 `call_target_builder`/`resolve_target`/`eval_run`/`run_benchmark` 接受 `project_root=`。`evalkit validate --project` 与 `evalkit doctor` 输出 `status`/`diagnostics`/`summary`/`resolved_paths`/`components`/`dataset_content_digest` 等结构化 JSON，检查标准布局、配置路径、legacy/duplicate 数据目录、外部 symlink、`.gitignore`/git 跟踪与锁定 Benchmark 一致性；`evalkit paths`/`migrate` 提供标准目录职责说明和带冲突检查的 dry-run/apply 迁移，`init` 支持 `--dry-run`/`--adopt-existing` 与受控 `.gitignore`/`<project>/datasets/README.md` 模板。
+- 目录资源集、数据内容锁定与组件别名（1.2.5）：`ResourceRef.files` + `ResourceFile` 表达目录级资源集合，`build_resource_set`/`resource_set_digest` 生成并校验逐文件与聚合摘要；`BenchmarkSpec.dataset_content_digest` 可由 `evalkit lock --content` 锁定并在 `lock --check`、`validate --benchmark`、`run_benchmark`/`eval_run` 中重算校验；`evalkit lock` 支持批量基准/目录与 `--project` judge_config 注入；装饰器 `aliases=` 与 `ComponentRegistry.register_alias` 提供历史 `ArtifactRef` 的弃用别名解析（发出 `DeprecationWarning` 且仍校验 digest）。
 - Seed 贯通：`RunManifest.seed` 在 LocalRunner/MultiprocessingRunner 执行时显式传入，并以 `(seed, sample_id)` 确定性派生 per-sample seed；签名含 `seed`/`sample_seed` 的 test 收到注入值，执行上下文暴露 `current_seed_context()`，内置 RAG/IE adapter 将 seed 透传给声明参数的 target；旧 `_dispatch`/test 签名保持兼容；运行摘要/CLI 以 `seed_consumed` 标记是否声明消费 seed（未消费为 `false`）。
 - `env_digest` 边界：`RunManifest.env_digest` 仅覆盖运行时环境（Python/平台/machine）；依赖版本、git commit、PDF/解析器/Prompt/schema/HPO 等资产摘要必须写入显式 metadata/字段，不能依赖 `env_digest`。
 
@@ -335,6 +340,13 @@ judge_config:
 - `ExperimentLedger.run_health`/`prune`、`eval_run(..., rerun_failed=True)`、CLI `prune`/`run --rerun-failed` 提供失败 run 清理与替换；同 `run_id` manifest 冲突输出差异字段与恢复建议。
 - `verify`/`compare`/`re-eval`/`prune` 支持 `--project`；`register_components` 默认返回含内置 `target_predict` 的完整 `ComponentRecord` 列表；插件前缀规则为 `id == plugin` 或 `<plugin>_`/`<plugin>.` 前缀。
 - 设计记录见 [ADR-009](../adr/ADR-009-feedback-batch-targets-stats-plans.md)。
+
+### 1.2.5 项目路径、布局校验、资源集与数据内容锁定（TASK-034）
+
+- `evalkit.core.paths`/`evalkit.paths` 提供 `ProjectPaths` 与 `project_root`/`datasets_root`/`reports_root`/`outputs_root`/`configs_root`/`project_context`/`resolve_project_path`；`load_project` 支持项目根变量插值；dataset/target 工厂可按声明注入 `project_root`/`context`。
+- `evalkit init` `.gitignore` 默认忽略标准 datasets 内容与 reports 产物并保留脚手架文件，新增 `<project>/datasets/README.md`、`--dry-run`、`--adopt-existing`；`evalkit validate --project`/`doctor` 提供项目布局、路径、组件、资源、git 边界、legacy/duplicate 目录与 benchmark 一致性诊断；`evalkit paths`/`migrate` 提供目录职责与带冲突检查的迁移。
+- `ResourceRef.files` 目录资源集合（逐文件与聚合摘要）、`BenchmarkSpec.dataset_content_digest` 与 `evalkit lock --content` 数据内容锁定、批量锁定/`--project` judge_config 注入、以及组件 `aliases=` 弃用别名解析。
+- 设计记录见 [ADR-011](../adr/ADR-011-project-paths-checks-resource-sets-aliases.md)。
 
 ### V1.1.1 账本完整性 fail-closed 与校验文档（TASK-010）
 

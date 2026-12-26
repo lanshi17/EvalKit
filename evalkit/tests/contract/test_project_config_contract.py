@@ -36,6 +36,7 @@ def test_project_template_scaffolds_src_layout_and_tests() -> None:
         "configs/runtime.yaml",
         "configs/scoring.yaml",
         "configs/target.yaml",
+        "datasets/README.md",
         "datasets/golden/.gitkeep",
         "datasets/manifests/.gitkeep",
         "datasets/processed/samples.jsonl",
@@ -73,6 +74,8 @@ def test_project_template_scaffolds_src_layout_and_tests() -> None:
     assert '@dataset("my_eval_project_dataset"' in files[
         "src/my_eval_project/example.py"
     ]
+    assert "project_root" in files["src/my_eval_project/example.py"]
+    assert "parents[2]" not in files["src/my_eval_project/example.py"]
     assert "def test_project_manifest_and_data_load" in files[
         "tests/test_project.py"
     ]

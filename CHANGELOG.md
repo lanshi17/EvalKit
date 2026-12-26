@@ -4,6 +4,56 @@ All notable changes to `evalkit-core` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.5] - 2026-12-26
+
+### Added
+
+- Project layout, path, and migration tooling: `evalkit.paths` /
+  `evalkit.core.paths` (`ProjectPaths`, `project_root`, `datasets_root`,
+  `reports_root`, `outputs_root`, `project_context`, `resolve_project_path`),
+  `${PROJECT_ROOT}`/`${DATASETS_ROOT}`/`${REPORTS_ROOT}`/`${OUTPUTS_ROOT}`
+  interpolation in `load_project()`, and `project_root`/`context` factory
+  injection in `call_factory`/`call_target_builder`/`resolve_target`/
+  `eval_run`/`run_benchmark`.
+- `evalkit validate --project PATH` and `evalkit doctor`: machine-readable
+  project diagnostics for layout, manifest/config path resolution, component
+  resolution, dataset content digest, legacy/duplicate data directories,
+  external symlink mounts, `.gitignore` coverage/tracked data, and consistency
+  with locked benchmark files (`benchmark_id`, `judge_config`, component
+  refs/digests, dataset content digest); `--strict` promotes warnings to
+  failure and `--output FILE` writes the JSON response.
+- `evalkit paths` (resolved roots and reports/outputs responsibilities) and
+  `evalkit migrate` (dry-run/apply file migration with conflict checks and
+  legacy `<project>/data/`/`<project>/gold/`/`<project>/archive/` mapping suggestions).
+- Directory resource sets: `ResourceFile`, `ResourceRef.files`,
+  `build_resource_set`, and `resource_set_digest` with per-file and aggregate
+  SHA-256 verification.
+- Component aliases via `aliases=` on all component decorators and
+  `ComponentRegistry.register_alias`, resolving deprecated `ArtifactRef`
+  lookups with a `DeprecationWarning` while still verifying digests.
+- `BenchmarkSpec.dataset_content_digest` plus `evalkit lock --content` to pin
+  resolved dataset content in locked benchmarks; verified by `lock --check`,
+  `validate --benchmark`, `run_benchmark`, `eval_run`, and strict runs.
+- `evalkit lock` accepts repeated `--benchmark` paths or a directory, supports
+  `--project` defaults, and fills missing benchmark `judge_config` from
+  `<project>/configs/scoring.yaml`.
+
+### Changed
+
+- `evalkit init` `.gitignore` now ignores `<project>/datasets/{raw,processed,golden,manifests}`
+  contents and `<project>/reports/` artifacts while keeping README, `.gitkeep`, sample
+  data, and report templates; generated projects include `<project>/datasets/README.md`
+  and use injected `project_root` instead of hard-coded parent arithmetic.
+- `evalkit init` adds `--dry-run` and `--adopt-existing`/`--adopt` to preview or
+  fill missing scaffold files without overwriting existing files.
+- `evalkit validate` no longer requires `--benchmark`; benchmark-only payloads
+  add `resolved_paths`, `diagnostics`, and `locked_dataset_content_digest`.
+- `evalkit run` output adds a `preflight` block with resolved dataset config
+  paths, component refs, and `dataset_content_digest`.
+- Project `resource_base_dir` defaults to the project root for all project
+  commands; dataset/target factory context is active while loading project
+  scripts/factories.
+
 ## [1.2.4] - 2026-12-23
 
 ### Added
@@ -86,10 +136,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `evalkit init [path]` now scaffolds a lean `src`-layout project:
   `pyproject.toml` (project metadata, `evalkit-core>=1.2.1,<2` dependency,
   `evalkit.components` entry point, pytest config), `evalkit.yaml` and
-  decoupled `configs/{data,target,runtime,scoring}.yaml`, a `src/<package>/`
+  decoupled `<project>/configs/{data,target,runtime,scoring}.yaml`, a `src/<package>/`
   plugin package (`register_components` + `example.py`), compatible
-  `datasets/{raw,processed,golden,manifests}` directories with sample data,
-  `reports/`, `outputs/`, `docs/index.md`, `scripts/README.md`,
+  `<project>/datasets/{raw,processed,golden,manifests}` directories with sample data,
+  `<project>/reports/`, `<project>/outputs/`, `docs/index.md`, `scripts/README.md`,
   `tests/test_project.py`, README and `.gitignore`; existing files are
   protected unless `--force` is passed.
 
@@ -98,8 +148,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `evalkit init [path]` scaffolds a runnable project with decoupled
-  `configs/data.yaml`, `configs/target.yaml`, `configs/runtime.yaml`, and
-  `configs/scoring.yaml` documents, an example plugin, sample data, and a
+  `<project>/configs/data.yaml`, `<project>/configs/target.yaml`, `<project>/configs/runtime.yaml`, and
+  `<project>/configs/scoring.yaml` documents, an example plugin, sample data, and a
   project README; existing files are protected unless `--force` is passed.
 - `evalkit run --project evalkit.yaml` merges the decoupled project sections:
   data/target runtime configs stay separate, runtime settings supply defaults

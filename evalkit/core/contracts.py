@@ -97,14 +97,53 @@ class SampleView(Mapping[str, Any]):
         return 4
 
 
+def _validate_resource_relative_path(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Resource path must not be blank")
+    if value.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", value):
+        raise ValueError("Resource path must be relative")
+    parts = value.replace("\\", "/").split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(
+            "Resource path must not contain empty, '.' or '..' segments"
+        )
+    return value
+
+
+class ResourceFile(_FrozenStrictModel):
+    """One file entry inside a directory resource set."""
+
+    path: str = Field(min_length=1)
+    digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+    @field_validator("path")
+    @classmethod
+    def _relative_path(cls, value: str) -> str:
+        return _validate_resource_relative_path(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_digest_fail_closed(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "digest" in data:
+            digest = data["digest"]
+            if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+                raise DigestMismatchError(
+                    "ResourceFile.digest must match 'sha256:<64 lowercase hex characters>'",
+                    expected=None,
+                    actual=digest if isinstance(digest, str) else repr(digest),
+                )
+        return data
+
+
 class ResourceRef(_FrozenStrictModel):
-    """Locked reference to an external file resource resolved by core."""
+    """Locked reference to an external file or directory-set resource."""
 
     resource_id: str = Field(pattern=r"^[a-z0-9_.-]+$")
     version: str = Field(min_length=1)
     path: str = Field(min_length=1)
     digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     schema_version: str = SCHEMA_VERSION
+    files: list[ResourceFile] | None = None
 
     @field_validator("version")
     @classmethod
@@ -116,14 +155,21 @@ class ResourceRef(_FrozenStrictModel):
     @field_validator("path")
     @classmethod
     def _relative_path(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("ResourceRef.path must not be blank")
-        if value.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", value):
-            raise ValueError("ResourceRef.path must be relative")
-        parts = value.replace("\\", "/").split("/")
-        if any(part in ("", ".", "..") for part in parts):
+        return _validate_resource_relative_path(value)
+
+    @field_validator("files")
+    @classmethod
+    def _unique_resource_files(
+        cls,
+        value: list[ResourceFile] | None,
+    ) -> list[ResourceFile] | None:
+        if value is None:
+            return None
+        paths = [item.path for item in value]
+        duplicates = sorted({path for path in paths if paths.count(path) > 1})
+        if duplicates:
             raise ValueError(
-                "ResourceRef.path must not contain empty, '.' or '..' segments"
+                f"ResourceRef.files contains duplicate paths: {duplicates}"
             )
         return value
 
@@ -316,6 +362,7 @@ __all__ = [
     "MetricSpec",
     "MissingPolicy",
     "Report",
+    "ResourceFile",
     "ResourceRef",
     "RunManifest",
     "SCHEMA_VERSION",

@@ -156,6 +156,13 @@ def register_components(
                 record.target,
                 metadata=dict(record.metadata),
             )
+            for alias in record.metadata.get("aliases") or ():
+                if (
+                    isinstance(alias, (list, tuple))
+                    and len(alias) == 2
+                    and all(isinstance(part, str) for part in alias)
+                ):
+                    active.register_alias(alias[0], alias[1], registered_record)
             key = (
                 registered_record.kind,
                 registered_record.ref.artifact_id,

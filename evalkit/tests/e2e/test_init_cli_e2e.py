@@ -17,6 +17,7 @@ EXPECTED_FILES = {
     "configs/runtime.yaml",
     "configs/scoring.yaml",
     "configs/target.yaml",
+    "datasets/README.md",
     "datasets/golden/.gitkeep",
     "datasets/manifests/.gitkeep",
     "datasets/processed/samples.jsonl",
