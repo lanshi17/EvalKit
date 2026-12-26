@@ -42,6 +42,7 @@ def _apply(
     metadata: dict[str, Any],
     config: Any = None,
     resources: Sequence[Any] = (),
+    aliases: Sequence[str | tuple[str, str]] = (),
 ) -> F:
     if not callable(func):
         raise SchemaError(f"@{kind} can only decorate callables")
@@ -50,6 +51,28 @@ def _apply(
         metadata = {**metadata, "resources": normalized_resources}
     if config is not None:
         metadata = {**metadata, "config": config}
+    normalized_aliases: list[tuple[str, str]] = []
+    for alias in aliases or ():
+        if isinstance(alias, str):
+            normalized_aliases.append((alias, version))
+        elif (
+            isinstance(alias, (tuple, list))
+            and len(alias) == 2
+            and all(isinstance(part, str) for part in alias)
+        ):
+            normalized_aliases.append((alias[0], alias[1]))
+        else:
+            raise SchemaError(
+                f"@{kind} aliases must be strings or (alias_id, version) pairs"
+            )
+    if normalized_aliases:
+        metadata = {
+            **metadata,
+            "aliases": [
+                [alias_id, alias_version]
+                for alias_id, alias_version in normalized_aliases
+            ],
+        }
     ref = ArtifactRef(
         artifact_id=artifact_id,
         version=version,
@@ -61,6 +84,8 @@ def _apply(
     )
     active_registry = registry if registry is not None else default_registry
     record = active_registry.register(kind, ref, func, metadata=metadata)
+    for alias_id, alias_version in normalized_aliases:
+        active_registry.register_alias(alias_id, alias_version, record)
     setattr(func, "__evalkit_ref__", record.ref)
     setattr(func, "__evalkit_kind__", record.kind)
     setattr(func, "__evalkit_metadata__", dict(record.metadata))
@@ -72,10 +97,20 @@ def dataset(
     version: str = "1.0.0",
     *,
     config: Any = None,
+    aliases: Sequence[str | tuple[str, str]] = (),
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     def decorator(func: F) -> F:
-        return _apply("dataset", func, artifact_id, version, registry, {}, config=config)
+        return _apply(
+            "dataset",
+            func,
+            artifact_id,
+            version,
+            registry,
+            {},
+            config=config,
+            aliases=aliases,
+        )
 
     return decorator
 
@@ -85,10 +120,20 @@ def test(
     version: str = "1.0.0",
     *,
     config: Any = None,
+    aliases: Sequence[str | tuple[str, str]] = (),
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     def decorator(func: F) -> F:
-        return _apply("test", func, artifact_id, version, registry, {}, config=config)
+        return _apply(
+            "test",
+            func,
+            artifact_id,
+            version,
+            registry,
+            {},
+            config=config,
+            aliases=aliases,
+        )
 
     return decorator
 
@@ -106,6 +151,7 @@ def metric(
     zero_denominator_policy: ZeroDenominatorPolicy = "auto",
     resources: Sequence[Any] = (),
     config: Any = None,
+    aliases: Sequence[str | tuple[str, str]] = (),
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     spec = MetricSpec(
@@ -130,6 +176,7 @@ def metric(
             {"spec": spec},
             config=config,
             resources=resources,
+            aliases=aliases,
         )
 
     return decorator
@@ -142,6 +189,7 @@ def evaluator(
     metrics: Sequence[Callable[..., Any] | ArtifactRef] = (),
     resources: Sequence[Any] = (),
     config: Any = None,
+    aliases: Sequence[str | tuple[str, str]] = (),
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     metric_refs = tuple(_normalize_metric_ref(item) for item in metrics)
@@ -156,6 +204,7 @@ def evaluator(
             {"metrics": metric_refs},
             config=config,
             resources=resources,
+            aliases=aliases,
         )
 
     return decorator
@@ -167,6 +216,7 @@ def aggregator(
     *,
     config: Any = None,
     resources: Sequence[Any] = (),
+    aliases: Sequence[str | tuple[str, str]] = (),
     registry: ComponentRegistry | None = None,
     **options: Any,
 ) -> Callable[[F], F]:
@@ -182,6 +232,7 @@ def aggregator(
             {"options": dict(options)},
             config=effective_config,
             resources=resources,
+            aliases=aliases,
         )
 
     return decorator
@@ -192,6 +243,7 @@ def target(
     version: str = "1.0.0",
     *,
     config: Any = None,
+    aliases: Sequence[str | tuple[str, str]] = (),
     registry: ComponentRegistry | None = None,
 ) -> Callable[[F], F]:
     """Register a target adapter factory as a locked component.
@@ -206,7 +258,16 @@ def target(
     """
 
     def decorator(func: F) -> F:
-        return _apply("target", func, artifact_id, version, registry, {}, config=config)
+        return _apply(
+            "target",
+            func,
+            artifact_id,
+            version,
+            registry,
+            {},
+            config=config,
+            aliases=aliases,
+        )
 
     return decorator
 

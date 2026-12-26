@@ -6,6 +6,7 @@ import hmac
 import importlib.metadata
 import re
 import threading
+import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
@@ -55,6 +56,7 @@ class ComponentRegistry:
 
     def __init__(self) -> None:
         self._records: dict[tuple[str, str], ComponentRecord] = {}
+        self._aliases: dict[tuple[str, str], ComponentRecord] = {}
         self._lock = threading.RLock()
 
     def register(
@@ -79,6 +81,17 @@ class ComponentRegistry:
         )
         key = (ref.artifact_id, ref.version)
         with self._lock:
+            alias_target = self._aliases.get(key)
+            if alias_target is not None:
+                if alias_target.kind != kind or not hmac.compare_digest(
+                    alias_target.ref.digest,
+                    ref.digest,
+                ):
+                    raise RegistryConflictError(
+                        f"Registration for {ref.artifact_id}@{ref.version} conflicts "
+                        "with an existing alias"
+                    )
+                return alias_target
             existing = self._records.get(key)
             if existing is not None:
                 if existing.kind != kind or not hmac.compare_digest(existing.ref.digest, ref.digest):
@@ -90,6 +103,48 @@ class ComponentRegistry:
                 return existing
             self._records[key] = record
         return record
+
+    def register_alias(
+        self,
+        alias_id: str,
+        alias_version: str,
+        record: ComponentRecord,
+    ) -> None:
+        """Register a deprecated ``(alias_id, alias_version)`` mapping to a record."""
+
+        if not isinstance(alias_id, str) or not _ARTIFACT_ID_RE.fullmatch(alias_id):
+            raise SchemaError(f"Invalid alias artifact id: {alias_id!r}")
+        if not isinstance(alias_version, str) or not _SEMVER_RE.fullmatch(alias_version):
+            raise SchemaError(f"Invalid alias SemVer version: {alias_version!r}")
+        if not isinstance(record, ComponentRecord):
+            raise SchemaError("register_alias expects a ComponentRecord")
+        key = (alias_id, alias_version)
+        with self._lock:
+            existing_record = self._records.get(key)
+            if existing_record is not None and (
+                existing_record.kind != record.kind
+                or not hmac.compare_digest(
+                    existing_record.ref.digest,
+                    record.ref.digest,
+                )
+            ):
+                raise RegistryConflictError(
+                    f"Alias {alias_id}@{alias_version} conflicts with a registered component"
+                )
+            existing_alias = self._aliases.get(key)
+            if existing_alias is not None and (
+                existing_alias.kind != record.kind
+                or existing_alias.ref.artifact_id != record.ref.artifact_id
+                or existing_alias.ref.version != record.ref.version
+                or not hmac.compare_digest(
+                    existing_alias.ref.digest,
+                    record.ref.digest,
+                )
+            ):
+                raise RegistryConflictError(
+                    f"Conflicting alias registration for {alias_id}@{alias_version}"
+                )
+            self._aliases[key] = record
 
     def resolve_ref(
         self,
@@ -128,16 +183,39 @@ class ComponentRegistry:
                     for (identifier, _), record in self._records.items()
                     if identifier == lookup_id and (kind is None or record.kind == kind)
                 ]
+                alias_candidates = [
+                    record
+                    for (identifier, _), record in self._aliases.items()
+                    if identifier == lookup_id and (kind is None or record.kind == kind)
+                ]
+            if not candidates:
+                candidates = alias_candidates
             if not candidates:
                 raise ArtifactNotFoundError(f"Artifact not found: {lookup_id!r}")
             record = max(candidates, key=lambda item: _version_key(item.ref.version))
         else:
             if not isinstance(lookup_version, str) or not _SEMVER_RE.fullmatch(lookup_version):
                 raise SchemaError(f"Invalid SemVer version: {lookup_version!r}")
+            alias_record: ComponentRecord | None = None
             with self._lock:
                 record = self._records.get((lookup_id, lookup_version))
+                if record is None:
+                    alias_record = self._aliases.get((lookup_id, lookup_version))
             if record is None or (kind is not None and record.kind != kind):
-                raise ArtifactNotFoundError(f"Artifact not found: {lookup_id}@{lookup_version}")
+                if alias_record is not None and (
+                    kind is None or alias_record.kind == kind
+                ):
+                    record = alias_record
+                    warnings.warn(
+                        f"Component {lookup_id}@{lookup_version} is a deprecated alias "
+                        f"for {record.ref.artifact_id}@{record.ref.version}",
+                        DeprecationWarning,
+                        stacklevel=2,
+                    )
+                else:
+                    raise ArtifactNotFoundError(
+                        f"Artifact not found: {lookup_id}@{lookup_version}"
+                    )
 
         config = record.metadata.get("config") if isinstance(record.metadata, Mapping) else None
         resources = (
@@ -223,6 +301,7 @@ class ComponentRegistry:
     def clear(self) -> None:
         with self._lock:
             self._records.clear()
+            self._aliases.clear()
 
     def __len__(self) -> int:
         with self._lock:

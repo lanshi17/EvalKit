@@ -219,6 +219,7 @@ cd my-eval
 │   ├── __init__.py              # register_components entry point
 │   └── example.py               # 示例 dataset/target/test/metric/evaluator
 ├── datasets/
+│   ├── README.md
 │   ├── raw/
 │   ├── processed/
 │   │   └── samples.jsonl
@@ -248,8 +249,8 @@ cd my-eval
 | `<project>/configs/runtime.yaml` | 运行时 | `runtime`（`local`/`mp`）、`concurrency`、`timeout_s`、`max_retries`、`retry_backoff_s`、`seeds`、`output_dir` |
 | `<project>/configs/scoring.yaml` | 评分 | `evaluator`（可选 `evaluator_version`）、`metrics`、`aggregator`（可选 version）、`judge_config` |
 | `<project>/src/<package>/` | 自定义插件包 | `__init__.py` 的 `register_components` 与 `example.py` 的示例 dataset/target/test/metric/evaluator |
-| `<project>/datasets/{raw,processed,golden,manifests}/` | 数据目录 | `<project>/datasets/processed/samples.jsonl` 为两条可直接运行的 JSONL 样本；其余目录含 `.gitkeep` 占位 |
-| `<project>/reports/`、`<project>/outputs/` | 报告与产物 | `<project>/reports/templates/` 与 `<project>/outputs/.gitkeep` 占位；`<project>/outputs/*` 默认忽略 |
+| `<project>/datasets/{raw,processed,golden,manifests}/` | 数据目录 | 标准四分类数据根；`<project>/datasets/README.md` 说明私有数据不入库；`<project>/datasets/processed/samples.jsonl` 为两条可直接运行的 JSONL 样本；`.gitignore` 默认忽略 `raw`/`processed`/`golden`/`manifests` 内容，仅保留 README、`.gitkeep` 与示例 `samples.jsonl` |
+| `<project>/reports/`、`<project>/outputs/` | 报告与产物 | `<project>/reports/` 用于生成的评测报告与报告模板（`.gitignore` 忽略产物，保留 `.gitkeep` 与 `<project>/reports/templates/`）；`<project>/outputs/` 用于本地运行产物/临时输出（内容默认忽略，保留 `.gitkeep`） |
 | `<project>/docs/index.md`、`<project>/scripts/README.md` | 文档与脚本 | 评估方法/指标文档与数据准备/报告辅助脚本入口 |
 | `<project>/tests/test_project.py` | 项目测试 | 校验 `evalkit.yaml` 可加载、示例数据存在且插件包可注册组件 |
 
@@ -263,7 +264,24 @@ cd my-eval
 - `runtime.yaml` 的值仅在对应 CLI 参数缺省时生效；`--seeds`/`--seed`、`--runtime`、`--concurrency`、`--timeout-s`、`--max-retries`、`--retry-backoff-s`、`--output-dir`、`--judge-config`、`--target-fingerprint` 均可覆盖项目值。
 - `script` 与相对 `output_dir` 相对项目清单所在目录解析，因此可从任意 cwd 执行 `--project /path/to/evalkit.yaml`。
 
-重复执行 `evalkit init` 默认拒绝覆盖已存在文件；`--force` 显式覆盖。生成的 `src/<package>/example.py` 展示 dataset、target、test、metric 与 evaluator 的最小实现，`<project>/datasets/processed/samples.jsonl` 为示例输入；`pyproject.toml` 注册 `evalkit.components` entry point，`evalkit.yaml` 同时通过 `script` 指向 `src/<package>/example.py` 以便安装前即可运行。在项目目录执行 `python -m pytest -q` 可运行自动生成的冒烟测试。
+重复执行 `evalkit init` 默认拒绝覆盖已存在文件；`--force` 显式覆盖，`--adopt-existing`/`--adopt` 仅补齐缺失的脚手架文件并保留既有文件，`--dry-run` 预览将写入/跳过/冲突的文件与 legacy 目录迁移建议。生成的 `src/<package>/example.py` 展示 dataset、target、test、metric 与 evaluator 的最小实现，并通过工厂声明的 `project_root` 参数解析数据路径（不再硬编码 `Path(__file__).parents[...]`），`<project>/datasets/processed/samples.jsonl` 为示例输入；`pyproject.toml` 注册 `evalkit.components` entry point，`evalkit.yaml` 同时通过 `script` 指向 `src/<package>/example.py` 以便安装前即可运行。在项目目录执行 `python -m pytest -q` 可运行自动生成的冒烟测试。
+
+项目路径与诊断命令（1.2.5）：
+
+```bash
+evalkit validate --project evalkit.yaml          # 机器可读 status/diagnostics/summary JSON
+evalkit validate --project evalkit.yaml --strict # warning 也视为失败
+evalkit doctor                                   # 项目诊断 + legacy 目录迁移建议
+evalkit paths --project evalkit.yaml             # root/datasets_root/reports_root/outputs_root 等
+evalkit migrate --project evalkit.yaml           # dry-run 迁移清单与冲突检查
+evalkit migrate --project evalkit.yaml --apply   # 仅无冲突时移动文件
+```
+
+- Python API：`from evalkit.paths import project_root, datasets_root, reports_root, outputs_root, project_paths, project_context, resolve_project_path`（`evalkit.core.paths` 同源；`evalkit.paths` 也可通过 `import evalkit; evalkit.paths` 访问）。解析顺序：显式 `start` → 活动 `project_context` → `EVALKIT_PROJECT_ROOT` → 最近 `evalkit.yaml` → cwd。
+- YAML 插值：`load_project()` 会递归替换清单与 section 中的 `${PROJECT_ROOT}`、`${CONFIGS_ROOT}`、`${DATASETS_ROOT}`、`${RAW_ROOT}`、`${PROCESSED_ROOT}`、`${GOLDEN_ROOT}`、`${MANIFESTS_ROOT}`、`${REPORTS_ROOT}`、`${OUTPUTS_ROOT}`；未知 `${...}` 保留字面值。
+- 工厂注入：`@dataset`/`@target` 工厂可声明 `project_root`（`Path`）和/或 `context`（`ProjectPaths`）参数，CLI/Python `eval_run(..., project_root=...)`/`run_benchmark(..., project_root=...)` 会在签名声明时注入；原有 `config`/`**kwargs` 协议不变。
+- `evalkit validate --project`/`doctor` 检查：标准布局目录；`evalkit.yaml` 引用的 script 与四个 concern 文件；`<project>/configs/data.yaml` 的 `samples_file` 等路径与 `<project>/configs/target.yaml` 路径是否存在/占位符是否解析/是否指向项目外；数据集/目标/评分组件解析与 digest；资源校验；dataset 内容摘要；legacy/duplicate 数据目录（`<project>/data/`、`<project>/gold/`、`<project>/archive/`、`<project>/datasets/data/`、`<project>/benchmark/`、`<project>/deploy/evaluation/`）与外部 symlink 挂载；`.gitignore` 是否覆盖 datasets/reports/outputs 以及是否误跟踪研究数据；以及与显式 `--benchmark` 或 `<project>/benchmarks/` 下锁定 Benchmark 在 `benchmark_id`、`judge_config`、组件 ref/digest、`dataset_content_digest` 上的一致性。
+- `evalkit migrate` 默认 dry-run，按 legacy `data`→`<project>/datasets/raw`、`gold`→`<project>/datasets/golden`、`archive`→`<project>/datasets/raw/archive` 建议或自定义 `--map SRC=DEST` 生成逐文件移动清单；目标已存在等冲突会整体拒绝并返回非零，只有 `--apply` 且无冲突才执行移动。
 
 ## 3. 用 CLI 跑通一个 IE 示例
 
@@ -522,9 +540,17 @@ resources:
 #### 锁定外部资源 `ResourceRef`
 
 - `ResourceRef(resource_id, version, path, digest)`：`path` 必须为相对 POSIX 路径且不含空段、`.`、`..`；`digest` 为 `sha256:<64 hex>`；同一 Benchmark/Manifest 内 `resource_id` 必须唯一。
-- 运行前 core 解析并校验资源：`resolve_resource(ref, base_dir=...)` 检查路径 containment（含 symlink 解析）、要求常规文件并校验 SHA-256；缺失抛 `ArtifactNotFoundError`，摘要不符抛 `DigestMismatchError`，路径越界或非法声明抛 `SchemaError`。重复/冲突 `resource_id` fail-closed。
+- 目录资源集合：`ResourceRef` 增加可选 `files: list[ResourceFile]`（每项 `path` + `digest`）。`build_resource_set(resource_id, version, path, base_dir=...)` 按相对路径排序遍历目录并生成逐文件摘要与聚合 `digest`（`resource_set_digest(files)`）；`resolve_resource` 对目录集合校验成员 containment、逐文件存在/摘要以及聚合摘要。`evalkit lock` 遇到目录资源路径会自动生成 `files` 清单；逐文件路径不得逃逸目录，重复路径/`resource_id` fail-closed。
+- 运行前 core 解析并校验资源：`resolve_resource(ref, base_dir=...)` 检查路径 containment（含 symlink 解析）、要求常规文件（单文件模式）或目录（集合模式）并校验 SHA-256；缺失抛 `ArtifactNotFoundError`，摘要不符抛 `DigestMismatchError`，路径越界或非法声明抛 `SchemaError`。重复/冲突 `resource_id` fail-closed。
 - `BenchmarkSpec.resources` 与 `RunManifest.resources` 记录锁定资源；资源路径默认相对进程 cwd，可用 `resource_base_dir` 或 CLI `--resource-base-dir` 指定。
 - strict `verify_run` 会重新校验 manifest 资源摘要；`allow_unresolved=True` / `--allow-unresolved` 仅跳过缺失文件，不豁免摘要不符。插件/脚本可通过 `from evalkit.core import resolve_resource` 读取已验证资源文件。
+
+#### 数据集内容锁定 `dataset_content_digest` 与组件别名
+
+- `BenchmarkSpec` 新增可选 `dataset_content_digest`（`sha256:<64 hex>`）。`evalkit lock --content` 会解析 dataset 组件、按 `dataset_config` 求值样本并写入规范内容摘要；之后 `evalkit lock --check`、`evalkit validate --benchmark`、`run_benchmark`、`eval_run` 与 strict 流程都会重算并校验，数据变化抛 `DigestMismatchError`。未使用 `--content` 的旧锁定文件保持兼容（字段缺省 `null`）；已有该字段的文件在 `lock --check`/重锁时同样重算校验。
+- `evalkit lock` 可传重复 `--benchmark` 或目录一次性锁定/`--check` 全部 `.yaml`/`.yml`/`.json` Benchmark；`--project evalkit.yaml` 复用项目 script/plugin 与 resource base dir，并在 Benchmark 未声明 `judge_config` 时写入 `<project>/configs/scoring.yaml` 的 `judge_config`，避免多处重复维护。
+- 组件装饰器均支持 `aliases=`：`@dataset("new_id", version="1.5.0", aliases=["old_id", ("older_id", "1.0.0")])`；别名解析命中时发出 `DeprecationWarning`，仍校验传入 `ArtifactRef.digest` 与新组件一致，冲突别名注册抛 `RegistryConflictError`。`register_components` 与 CLI `--script` 会传播别名映射。
+- 诊断输出：`evalkit validate --project`/`doctor` 输出 `components`（artifact_id/version/digest/kind）、`resolved_paths`（解析后的配置路径及存在/项目内标记）、`dataset_content_digest`；`evalkit run` 输出 `preflight` 块包含 dataset/target ref、内容摘要与解析后的配置路径，便于在运行前定位路径与金标版本错配。
 
 #### 标准 Target 协议与内置通用 test
 
@@ -978,16 +1004,19 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 
 | 命令 | 关键参数 | 说明 |
 | --- | --- | --- |
-| `evalkit init` | `[path]`, `--name`, `--force` | 生成项目清单、解耦的 `configs/{data,target,runtime,scoring}.yaml`、`pyproject.toml`、`src/<package>/` 插件包、`<project>/datasets/{raw,processed,golden,manifests}`、`<project>/reports/`、`<project>/outputs/`、`<project>/docs/index.md`、`<project>/scripts/README.md` 与 `<project>/tests/test_project.py`；默认拒绝覆盖已存在文件 |
+| `evalkit init` | `[path]`, `--name`, `--force`, `--dry-run`, `--adopt-existing`/`--adopt` | 生成项目清单、解耦的 `<project>/configs/{data,target,runtime,scoring}.yaml`、`pyproject.toml`、`src/<package>/` 插件包、`<project>/datasets/{raw,processed,golden,manifests}`（含 `README.md` 与 `.gitkeep`/示例数据）、`<project>/reports/`、`<project>/outputs/`、`<project>/docs/index.md`、`<project>/scripts/README.md` 与 `<project>/tests/test_project.py`；`.gitignore` 默认忽略 datasets 内容与 reports/outputs 产物；默认拒绝覆盖已存在文件，`--adopt-existing` 仅补缺失文件，`--dry-run` 只预览 |
 | `evalkit run` | `--plugin`, `--script`, `--benchmark`, `--project`, `--mode`, `--seeds`/`--seed`, `--concurrency`, `--timeout-s`, `--runtime`, `--strict-lock`, `--dataset`/`--test`/`--target`/`--evaluator`/`--aggregator` 及 version、`--judge-config`, `--config`, `--resource-base-dir`, `--summary-only`, `--allow-metric-errors`, `--rerun-failed`, `--output-dir`, `--output`, `--slurm`, `--dry-run`, Slurm 资源参数 | 运行实验/声明式 Benchmark 并生成 Manifest/记录/指标/Report；stdout 仅 JSON（组件诊断转 stderr），`--output FILE` 写 JSON；`--project` 从解耦配置加载默认值（与 `--benchmark` 互斥）；target 可由插件/Benchmark ref/脚本解析；`--config` 作为 dataset/target 运行时配置覆盖声明值；`--summary-only` 去除 per-run `scores`/`details`、paired `sample_ids`、`metric_summary` `details` 与重复 report 块；`--resource-base-dir` 指定锁定资源基准目录；`--timeout-s` 设置逐样本超时并进入 runtime config digest；metric error 默认非零退出；`--rerun-failed` 需配合显式 `--run-id` 仅替换 failed/corrupt run |
 | `evalkit re-eval` | `run_id`, `--script`, `--plugin`, `--project`, `--mode`, `--evaluator`（可重复）与 version、`--metric` 与 version、`--aggregator` 及 version、`--strict-lock`, `--new-run-id`, `--summary-only`, `--allow-metric-errors`, `--output-dir`, `--output` | 零推理重评分并写入新 run/Report；`--project` 复用项目 script/output_dir 与 scoring 默认值 |
 | `evalkit compare` | `run_ids...`, `--strict-lock`, `--script`, `--project`, `--config`, `--aggregator`/`--aggregator-version`, `--family`, `--correction`, `--contrast`, `--bootstrap-resamples`, `--bootstrap-seed`, `--output-dir`, `--output` | 输出每指标 `mean`、`std`、`ci95_low`、`ci95_high`、`ok_count`、`skipped_count`、`aggregation`、两 run 的 `paired`，以及声明 family/contrast 时的 raw/Holm/BH p 值；`--project` 复用项目上下文 |
 | `evalkit verify` | `run_id`, `--script`, `--project`, `--config`, `--strict-lock`, `--allow-unresolved`, `--allow-metric-errors`, `--allow-missing-integrity`, `--resource-base-dir`, `--output-dir`, `--output` | 始终执行严格校验（接受显式 `--strict-lock`）：Manifest/ArtifactRef/样本指纹/组件解析/文件完整性/锁定资源摘要；通常需 `--script`/插件定义，`--project` 可提供 script/output_dir，离线核验用 `--allow-unresolved`；缺失/不可读 `integrity.json` 默认返回非零，显式 `--allow-missing-integrity` 降级告警并输出 `integrity_checked: false` |
 | `evalkit prune` | `run_ids...`, `--failed-only`, `--dry-run`, `--project`, `--output-dir`, `--output` | 删除指定 run 目录（含主动保护的 `--failed-only`）；输出 `pruned` 列表 |
 | `evalkit plan` | `PLAN.yaml`, `--output-dir`, `--output`, `--rerun-failed`, `--strict-lock`, `--bootstrap-resamples`, `--bootstrap-seed` | 执行多实验计划：按依赖执行/复用 run、门控、claim scope、矩阵展开与去重、target 复用，写耦合报告；门控失败 `status="gated"` 返回非零 |
-| `evalkit lock` | `--benchmark`, `--output`, `--check`, `--write`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 从 registry 补齐缺失组件 digest、从基准目录计算缺失资源 digest，校验 BenchmarkSpec；`--check` 与现有文件不一致返回非零 `StaleBenchmarkLock`；默认仅输出预览，写文件需 `--output` 或 `--write` |
-| `evalkit validate` | `--benchmark`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 解析全部 refs/digests 与 resources，仅求值 dataset（`--config` 覆盖 runtime dataset config）报告样本数与内容摘要，不执行 target |
+| `evalkit lock` | `--benchmark`（可重复或目录）, `--project`, `--output`, `--check`, `--write`, `--content`, `--script`, `--plugin`, `--config`, `--resource-base-dir` | 从 registry 补齐缺失组件 digest、从基准目录计算缺失资源 digest（目录资源生成 `files` 清单），校验 BenchmarkSpec；`--content` 记录 dataset 内容摘要并在 `--check` 时重算；`--project` 提供默认 script/plugin/resource base dir 并从 `<project>/configs/scoring.yaml` 填充缺失 `judge_config`；支持批量锁定/检查；`--check` 与现有文件不一致返回非零 `StaleBenchmarkLock`；默认仅输出预览，写文件需 `--output` 或 `--write` |
+| `evalkit validate` | `--benchmark`（可重复）, `--project`, `--script`, `--plugin`, `--config`, `--resource-base-dir`, `--strict`, `--output` | `--benchmark` 模式解析全部 refs/digests 与 resources，仅求值 dataset（`--config` 覆盖 runtime dataset config）报告样本数、内容摘要与解析路径，不执行 target；`--project` 模式输出布局/路径/组件/gitignore/legacy 目录/benchmark 一致性 `status`/`diagnostics`/`summary` JSON，`--strict` 对 warning 失败；可同时指定两者 |
 | `evalkit components` | `list|describe [ID]`, `--kind`, `--version`, `--plugin`, `--script`, `--config` | 枚举/描述 registry 组件（含自动注册的内置 `target_predict`） |
+| `evalkit doctor` | `--project`, `--strict`, `--output` | 项目诊断（默认查找 cwd/祖先 `evalkit.yaml`），输出与 `validate --project` 相同的诊断字段及 legacy 目录/迁移建议 |
+| `evalkit paths` | `--project`, `--output` | 输出项目根、configs/datasets/raw/processed/golden/manifests/reports/outputs 等解析路径与 reports/outputs 职责边界 |
+| `evalkit migrate` | `--project`, `--map SRC=DEST`（可重复）, `--apply` | 默认 dry-run 输出逐文件迁移清单与冲突检查；`--apply` 仅在无冲突时移动文件并清理空 legacy 目录 |
 | `evalkit --version` | 顶层选项 | 输出 `evalkit <version>` 并退出 0，无需子命令 |
 
 `--output-dir` 默认 `.evalkit/runs`；`--project` 模式下默认取 `runtime.yaml` 的 `output_dir`（相对项目根目录）。`evalkit run --slurm --dry-run` 不会调用真实 Slurm；`--dry-run` 必须与 `--slurm` 搭配。
@@ -1008,7 +1037,11 @@ CLI 的 `--plugin my_project` 会按插件前缀筛选已发现组件，并在�
 | 声明式 Benchmark 报 `DigestMismatchError` | YAML/JSON 中 `ArtifactRef.digest` 与 registry/组件源码不一致；重新从 `__evalkit_ref__` 生成锁定引用 |
 | `--project` 报 `SchemaError` | 检查 `evalkit.yaml` 的 `data`/`target`/`runtime`/`scoring` 路径是否存在、各 section 是否含未知字段；重复 seed、重复 `resource_id`、非法 `runtime` 均会 fail-closed |
 | `--project` 与 `--benchmark` 同时出现 | 两者互斥；声明式 Benchmark 自带数据/目标/评分锁定，项目配置只服务组件式 `run` |
-| `evalkit init` 报 `CliError` | 目标目录已有同名文件；确认后使用 `--force` 覆盖 |
+| `evalkit init` 报 `CliError` | 目标目录已有同名文件；确认后使用 `--force` 覆盖，或使用 `--adopt-existing` 仅补齐缺失文件、`--dry-run` 预览 |
+| `evalkit validate --project`/`doctor` 有 diagnostics | 按 `code`/`path` 修复：`config_path_missing`/`manifest_file_missing`/`script_missing` 指向缺失文件，`component_unresolved` 检查组件注册与版本，`legacy_data_directory`/`duplicate_data_directory` 用 `evalkit migrate` 规划迁移，`gitignore_uncovered`/`gitignore_tracked_data` 更新 `.gitignore` 并处理已跟踪数据，`benchmark_id_mismatch`/`judge_config_mismatch`/`component_lock_mismatch`/`dataset_content_digest_mismatch` 重新对齐 `evalkit.yaml`/`<project>/configs/scoring.yaml`/Benchmark 或重新锁定；`--strict` 会把 warning 也判为失败 |
+| `evalkit lock --check` 报 data digest 变化 / `validate --benchmark` 报 DigestMismatchError | 锁定文件包含 `dataset_content_digest`，但当前 dataset 解析出的金标/样本内容已变化；确认数据变更后用 `evalkit lock --benchmark ... --write --content` 重新锁定，或回滚数据 |
+| `Resource set ...` / 目录资源校验失败 | 检查 `ResourceRef.files` 是否覆盖当前目录全部文件、逐文件摘要与聚合摘要是否匹配；目录资源由 `evalkit lock` 生成，避免手工维护 SHA256SUMS；不要修改已锁定资源内容 |
+| 组件改名后旧 run `verify` 找不到组件 | 在新组件装饰器上声明 `aliases=["旧id"]` 或 `aliases=[("旧id","旧版本")]`（并加载定义脚本/插件），别名解析会发 `DeprecationWarning` 且仍校验旧 ref digest |
 | `latency_ms`/`token_usage` 为 `skipped` | 没有执行延迟或目标未返回保留键 `usage`；让 target/test 输出 `usage`，或检查 `EvaluationRecord` 字段 |
 | `Report` 聚合为 `error`/`skipped` | 检查 `MetricSpec.missing_policy`（`nan`/`error` 在存在缺失时产出对应状态）与自定义 aggregator 返回值是否为有限数值 |
 | `Report` 聚合为 `error` 且提示缺少 `weight` 或 `tp`/`fp`/`fn` | `weighted_mean` 需要 `details.weight`，`micro_f1` 需要 `details.tp/fp/fn`；缺失时 fail-closed 不再回退 mean |
@@ -1054,11 +1087,21 @@ python3 scripts/secrets-scan.py --range origin/master..HEAD
 - 本地复现 CI 的关键命令：`.venv/bin/python -m pytest -q evalkit/tests/`、`python3 scripts/check-docs-links.py --root . --check-ids AGENTS.md SPEC.md README.md docs`、`git diff --check`、`python3 scripts/secrets-scan.py --range origin/master..HEAD`、`python -m build --outdir evalkit/dist evalkit`。
 
 - 任务记录在 [docs/tasks/](tasks/)，验证证据在 [docs/evidence/](evidence/)。
-- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md)、[ADR-003](adr/ADR-003-fail-closed-hardening.md)、[ADR-006](adr/ADR-006-target-config-and-component-boundary.md)、[ADR-007](adr/ADR-007-runtime-config-resources-target-protocol.md)、[ADR-008](adr/ADR-008-rich-aggregation-resources-governance.md) 与 [ADR-009](adr/ADR-009-feedback-batch-targets-stats-plans.md)。
+- 设计记录见 [ADR-001](adr/ADR-001-core-contracts.md)、[ADR-002](adr/ADR-002-v1-completion-contracts.md)、[ADR-003](adr/ADR-003-fail-closed-hardening.md)、[ADR-006](adr/ADR-006-target-config-and-component-boundary.md)、[ADR-007](adr/ADR-007-runtime-config-resources-target-protocol.md)、[ADR-008](adr/ADR-008-rich-aggregation-resources-governance.md)、[ADR-009](adr/ADR-009-feedback-batch-targets-stats-plans.md)、[ADR-010](adr/ADR-010-compact-summary-version-and-discovery-warning.md) 与 [ADR-011](adr/ADR-011-project-paths-checks-resource-sets-aliases.md)。
 - `evalkit/core/` 的纯净边界由 AST 契约门禁持续检查（禁止领域插件、Slurm 命令等业务依赖）。
 - 修改 core 契约、Manifest/Output schema 或插件输出契约前，请先阅读 [AGENTS.md](../AGENTS.md) 的锁定规则与 [SPEC.md](../SPEC.md)。
 
 ### 11.2 升级、迁移与 target 配置语义
+
+#### 1.2.4 → 1.2.5 新特性与兼容说明
+
+- `evalkit init` 模板新增 `<project>/datasets/README.md` 与覆盖 datasets 内容/reports 产物的 `.gitignore` 规则；`--dry-run`/`--adopt-existing` 为新增选项，默认覆盖保护不变。
+- 新增 `evalkit.paths` / `evalkit.core.paths` 路径 API、`load_project` 项目根变量插值、dataset/target 工厂 `project_root`/`context` 注入，以及 `evalkit validate --project`/`doctor`/`paths`/`migrate` 命令。既有项目无需迁移即可加载；如配置中使用 `${PROJECT_ROOT}` 等变量会由 `load_project` 展开，未知 `${...}` 保持原样。
+- `ResourceRef` 新增可选 `files` 目录集合字段；既有单文件 `ResourceRef` 行为不变。`BenchmarkSpec` 新增可选 `dataset_content_digest`，默认 `null`，旧锁定文件兼容；需要锁定数据内容时使用 `evalkit lock --content`。
+- `evalkit lock --benchmark` 现接受重复参数或目录；单 Benchmark 的输出字段保持兼容，多 Benchmark 输出 `benchmarks` 列表。`evalkit lock --project` 会从 `<project>/configs/scoring.yaml` 填充缺失的 `judge_config`。
+- 装饰器 `aliases=` 为可选能力；未声明 aliases 的组件 digest/行为不变。别名解析发出 `DeprecationWarning`，建议新锁定文件统一使用新组件 id 并逐步淘汰别名。
+- `evalkit validate --benchmark` 新增 `resolved_paths`/`diagnostics`/`locked_dataset_content_digest` 字段；`evalkit run` 新增 `preflight` 字段；既有字段含义不变。
+- 设计记录见 [ADR-011](adr/ADR-011-project-paths-checks-resource-sets-aliases.md)。
 
 #### 1.0.8 → 1.0.9 深路径 import 迁移
 
